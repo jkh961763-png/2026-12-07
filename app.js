@@ -36,6 +36,7 @@ let lastInferenceTime = 0;
 let measuredInferenceFps = 0;
 let gateDistance = null;
 let inferenceSession = null;
+let slowModelLoadTimer = null;
 let lastVideoTimestamp = null;
 const lastEventAt = new Map();
 
@@ -516,7 +517,9 @@ function updateRiskBanner() {
   } else {
     banner.classList.add('risk-banner-idle');
     byId('riskBannerTitle').textContent = '暂无风险预警';
-    byId('riskBannerText').textContent = inferenceSession ? '载入视频后开始分析目标动态' : '正在载入浏览器检测模型';
+    byId('riskBannerText').textContent = inferenceSession
+      ? '载入视频后开始分析目标动态'
+      : '正在准备浏览器检测模型，请保持网络连接';
   }
 }
 
@@ -626,26 +629,38 @@ async function boot() {
   if (!window.ort) {
     byId('modelName').textContent = '无法载入推理组件：请检查网络';
     setStatus('模型加载失败', false);
+    byId('riskBannerText').textContent = '推理组件无法连接，请检查网络后刷新页面';
     return;
   }
   try {
     ort.env.wasm.wasmPaths = ORT_CDN;
     ort.env.wasm.numThreads = 1;
+    slowModelLoadTimer = setTimeout(() => {
+      if (inferenceSession) return;
+      byId('modelName').textContent = '模型仍在加载（约 10 MB），请保持网络连接';
+      byId('metricStatus').textContent = '模型加载较慢';
+      byId('riskBannerText').textContent = '首次打开正在下载并初始化检测模型，完成后会自动开始分析';
+    }, 20000);
     inferenceSession = await ort.InferenceSession.create(MODEL_URL, {
       executionProviders: ['wasm'],
       graphOptimizationLevel: 'all'
     });
+    clearTimeout(slowModelLoadTimer);
+    slowModelLoadTimer = null;
     byId('modelName').textContent = 'YOLO26n · 浏览器本地推理';
-    byId('videoName').textContent = '检测模型已就绪 · 正在载入案例视频';
     setStatus('模型已就绪', false);
-    await setVideoSource('CASE.mp4', '案例视频 · CASE', false);
+    if (!currentSourceName) await setVideoSource('CASE.mp4', '案例视频 · CASE', false);
   } catch (error) {
+    clearTimeout(slowModelLoadTimer);
+    slowModelLoadTimer = null;
     byId('modelName').textContent = '模型载入失败：' + error.message;
     byId('videoName').textContent = '请确认模型文件和网络连接可用';
     setStatus('模型加载失败', false);
+    byId('riskBannerText').textContent = '检测模型加载失败，请检查网络后刷新页面';
   }
   requestAnimationFrame(drawOverlay);
 }
 
 boot();
+
 
