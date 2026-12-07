@@ -30,7 +30,7 @@ let nextTrackId = 1;
 let loopVersion = 0;
 let currentSourceName = '';
 let activeObjectUrl = null;
-let replayUntil = null;
+let replayRange = null;
 let lastReplayAt = null;
 let lastInferenceTime = 0;
 let measuredInferenceFps = 0;
@@ -38,7 +38,9 @@ let gateDistance = null;
 let inferenceSession = null;
 let slowModelLoadTimer = null;
 let lastVideoTimestamp = null;
+let lastGlobalEventAt = -Infinity;
 const lastEventAt = new Map();
+const riskStreaks = new Map();
 
 function formatTime(seconds) {
   if (!Number.isFinite(seconds) || seconds < 0) return '00:00';
@@ -61,6 +63,32 @@ function updateVideoTime() {
   byId('videoTime').textContent = formatTime(video.currentTime || 0) + ' / ' + formatTime(video.duration || 0);
 }
 
+function updateReplayControls() {
+  if (!replayRange) return;
+  const span = Math.max(0.05, replayRange.end - replayRange.start);
+  const offset = Math.max(0, Math.min(span, video.currentTime - replayRange.start));
+  const seek = byId('replaySeek');
+  seek.max = String(span);
+  seek.value = String(offset);
+  byId('replayClock').textContent = formatTime(video.currentTime || replayRange.start) + ' / ' + formatTime(replayRange.end);
+  byId('replayToggle').textContent = video.paused
+    ? (video.currentTime >= replayRange.end - 0.05 ? '重新播放' : '继续播放')
+    : '暂停片段';
+}
+
+function startReplay(eventTime, label) {
+  if (!Number.isFinite(video.duration) || video.duration <= 0) return;
+  const start = Math.max(0, eventTime - 5);
+  const end = Math.min(video.duration, eventTime + 5);
+  replayRange = { start: start, end: end, eventTime: eventTime };
+  byId('replayBar').hidden = false;
+  byId('replayEventLabel').textContent = label || '事件前后各 5 秒';
+  byId('replayToggle').disabled = false;
+  video.currentTime = start;
+  updateReplayControls();
+  video.play().catch(() => {});
+}
+
 function resetSession() {
   loopVersion += 1;
   tracks.clear();
@@ -68,8 +96,11 @@ function resetSession() {
   events = [];
   lastEventAt.clear();
   lastVideoTimestamp = null;
+  lastGlobalEventAt = -Infinity;
   selectedId = null;
-  replayUntil = null;
+  replayRange = null;
+  byId('replayBar').hidden = true;
+  riskStreaks.clear();
   lastReplayAt = null;
   nextTrackId = 1;
   renderObjects();
@@ -148,9 +179,28 @@ byId('clearSelection').addEventListener('click', () => {
 byId('replayButton').addEventListener('click', async () => {
   const eventTime = lastReplayAt !== null ? lastReplayAt : (events[0] && events[0].time);
   if (eventTime === null || eventTime === undefined) return;
-  replayUntil = Math.min(video.duration || eventTime + 4, eventTime + 4);
-  video.currentTime = Math.max(0, eventTime - 4);
-  try { await video.play(); } catch (_) { /* browser may require a user gesture */ }
+  startReplay(eventTime, '最近一次风险 · 前后各 5 秒');
+});
+
+byId('replayToggle').addEventListener('click', () => {
+  if (!replayRange) return;
+  if (video.paused) {
+    if (video.currentTime >= replayRange.end - 0.05) video.currentTime = replayRange.start;
+    video.play().catch(() => {});
+  } else video.pause();
+  updateReplayControls();
+});
+
+byId('replaySeek').addEventListener('input', (event) => {
+  if (!replayRange) return;
+  video.currentTime = Math.min(replayRange.end, replayRange.start + Number(event.target.value));
+  updateReplayControls();
+});
+
+byId('replayClose').addEventListener('click', () => {
+  video.pause();
+  replayRange = null;
+  byId('replayBar').hidden = true;
 });
 
 video.addEventListener('loadedmetadata', () => {
@@ -167,29 +217,37 @@ video.addEventListener('loadedmetadata', () => {
 
 video.addEventListener('play', () => {
   setStatus('正在分析', true);
+  updateReplayControls();
   loopVersion += 1;
   inferLoop(loopVersion);
 });
 video.addEventListener('pause', () => {
   if (!video.ended) setStatus(visibleObjects.length ? '已暂停' : '等待分析', false);
+  updateReplayControls();
 });
 video.addEventListener('ended', () => {
-  replayUntil = null;
+  if (!replayRange) byId('replayBar').hidden = true;
   setStatus('分析完成', false);
 });
 video.addEventListener('timeupdate', () => {
   updateVideoTime();
-  if (replayUntil !== null && video.currentTime >= replayUntil) {
+  if (replayRange && video.currentTime >= replayRange.end) {
+    if (video.currentTime > replayRange.end) video.currentTime = replayRange.end;
     video.pause();
-    replayUntil = null;
   }
+  updateReplayControls();
 });
 video.addEventListener('seeking', () => {
+  if (replayRange && (video.currentTime < replayRange.start || video.currentTime > replayRange.end)) {
+    video.currentTime = Math.max(replayRange.start, Math.min(replayRange.end, video.currentTime));
+    return;
+  }
   if (lastVideoTimestamp !== null && Math.abs(video.currentTime - lastVideoTimestamp) > 1.5) {
     tracks.clear();
     visibleObjects = [];
     selectedId = null;
   }
+  updateReplayControls();
 });
 video.addEventListener('error', () => {
   if (video.currentSrc) {
@@ -319,7 +377,7 @@ function updateTracks(detections, time) {
     if (!best) {
       best = {
         id: nextTrackId++, classId: detection.classId, box: detection.box,
-        confidence: detection.confidence, history: [], lastSeen: time,
+        confidence: detection.confidence, history: [], hits: 0, createdAt: time, lastSeen: time,
         pixelSpeed: 0, speedKmh: null, gateCross: null, direction: '方向分析中',
         trend: '正在观察', intention: '持续观察', risk: { level: 'safe', label: '暂无风险' },
         vx: 0, vy: 0
@@ -331,6 +389,7 @@ function updateTracks(detections, time) {
     best.confidence = detection.confidence;
     best.lastSeen = time;
     best.classId = detection.classId;
+    best.hits += 1;
     const last = best.history[best.history.length - 1];
     if (!last || time - last.time >= 0.08) best.history.push({ time: time, x: center[0], y: center[1] });
     best.history = best.history.filter((point) => time - point.time <= 1.7).slice(-12);
@@ -348,12 +407,14 @@ function updateTracks(detections, time) {
 
 function updateMotion(track) {
   if (track.history.length < 2) return;
-  const last = track.history[track.history.length - 1];
-  let first = track.history[0];
-  if (last.time - first.time < 0.15 && track.history.length > 2) first = track.history[Math.floor(track.history.length / 2) - 1];
-  const dt = Math.max(0.01, last.time - first.time);
-  track.vx = (last.x - first.x) / dt;
-  track.vy = (last.y - first.y) / dt;
+  const samples = track.history.slice(-8);
+  const meanTime = samples.reduce((sum, point) => sum + point.time, 0) / samples.length;
+  const meanX = samples.reduce((sum, point) => sum + point.x, 0) / samples.length;
+  const meanY = samples.reduce((sum, point) => sum + point.y, 0) / samples.length;
+  const variance = samples.reduce((sum, point) => sum + (point.time - meanTime) ** 2, 0);
+  if (variance < 0.0001) return;
+  track.vx = samples.reduce((sum, point) => sum + (point.time - meanTime) * (point.x - meanX), 0) / variance;
+  track.vy = samples.reduce((sum, point) => sum + (point.time - meanTime) * (point.y - meanY), 0) / variance;
   track.pixelSpeed = Math.hypot(track.vx, track.vy);
   if (Math.abs(track.vx) > Math.abs(track.vy) * 1.25) track.direction = track.vx > 0 ? '向右行驶' : '向左行驶';
   else track.direction = track.vy > 0 ? '向下行驶' : '向上行驶';
@@ -386,7 +447,10 @@ function updateGateSpeed(track) {
     const crossTime = previous.time + fraction * (current.time - previous.time);
     if (track.gateCross && track.gateCross.index !== i) {
       const seconds = Math.abs(crossTime - track.gateCross.time);
-      if (seconds > 0.15 && seconds < 30) track.speedKmh = gateDistance / seconds * 3.6;
+      if (seconds > 0.15 && seconds < 30) {
+        const speed = gateDistance / seconds * 3.6;
+        track.speedKmh = speed <= 220 ? speed : null;
+      }
     }
     track.gateCross = { index: i, time: crossTime };
   }
@@ -394,12 +458,17 @@ function updateGateSpeed(track) {
 
 function analyzeRisk(objects, time) {
   for (const object of objects) object.risk = { level: 'safe', label: '暂无风险', ttc: null };
-  const diagonal = Math.hypot(captureCanvas.width, captureCanvas.height);
+  const currentPairs = new Set();
+  let selectedEvent = null;
   for (let i = 0; i < objects.length; i += 1) {
     for (let j = i + 1; j < objects.length; j += 1) {
       const a = objects[i];
       const b = objects[j];
       if (!(VEHICLE_CLASSES.has(a.classId) || VEHICLE_CLASSES.has(b.classId))) continue;
+      if (a.history.length < 4 || b.history.length < 4) continue;
+      const aHistory = a.history[a.history.length - 1].time - a.history[0].time;
+      const bHistory = b.history[b.history.length - 1].time - b.history[0].time;
+      if (aHistory < 0.35 || bHistory < 0.35 || a.confidence < 0.38 || b.confidence < 0.38) continue;
       const ca = boxCenter(a.box);
       const cb = boxCenter(b.box);
       const rx = cb[0] - ca[0];
@@ -407,45 +476,64 @@ function analyzeRisk(objects, time) {
       const distance = Math.hypot(rx, ry);
       let level = null;
       let ttc = null;
-      if (distance < diagonal * 0.027) {
+      const radiusA = Math.max(8, Math.hypot(a.box[2] - a.box[0], a.box[3] - a.box[1]) * 0.24);
+      const radiusB = Math.max(8, Math.hypot(b.box[2] - b.box[0], b.box[3] - b.box[1]) * 0.24);
+      const combinedRadius = radiusA + radiusB;
+      const boxOverlap = boxIoU(a.box, b.box) > 0.12;
+      const vx = b.vx - a.vx;
+      const vy = b.vy - a.vy;
+      const velocity2 = vx * vx + vy * vy;
+      const closing = rx * vx + ry * vy < 0;
+      if (boxOverlap && velocity2 > 100) {
         level = 'danger';
         ttc = 0;
-      } else {
-        const vx = b.vx - a.vx;
-        const vy = b.vy - a.vy;
-        const velocity2 = vx * vx + vy * vy;
-        if (velocity2 > 36) {
-          const closest = -(rx * vx + ry * vy) / velocity2;
-          if (closest > 0 && closest <= 2.5) {
-            const futureGap = Math.hypot(rx + vx * closest, ry + vy * closest);
-            if (futureGap < diagonal * 0.035) { level = closest <= 1.1 ? 'danger' : 'warning'; ttc = closest; }
-            else if (futureGap < diagonal * 0.075) { level = 'warning'; ttc = closest; }
-          }
+      } else if (distance < combinedRadius * 0.58 && velocity2 > 36) {
+        level = 'danger';
+        ttc = 0;
+      } else if (closing && velocity2 > 64) {
+        const closest = -(rx * vx + ry * vy) / velocity2;
+        if (closest > 0 && closest <= 3) {
+          const futureGap = Math.hypot(rx + vx * closest, ry + vy * closest);
+          if (futureGap < combinedRadius * 0.78 && closest <= 1.2) { level = 'danger'; ttc = closest; }
+          else if (futureGap < combinedRadius * 1.5) { level = 'warning'; ttc = closest; }
         }
       }
       if (!level) continue;
-      const label = distance < diagonal * 0.027 ? '目标距离过近' : '运动轨迹接近';
+      const key = Math.min(a.id, b.id) + ':' + Math.max(a.id, b.id);
+      currentPairs.add(key);
+      const previousRisk = riskStreaks.get(key);
+      const streak = previousRisk && time - previousRisk.time <= 0.9 ? previousRisk.count + 1 : 1;
+      riskStreaks.set(key, { count: streak, time: time });
+      if (streak < 2) continue;
+      const label = ttc === 0 ? '目标距离过近' : '预测路径交汇';
       for (const object of [a, b]) {
         if (severity(level) > severity(object.risk.level)) object.risk = { level: level, label: label, ttc: ttc };
       }
-      const key = Math.min(a.id, b.id) + ':' + Math.max(a.id, b.id);
       const previousEventAt = lastEventAt.has(key) ? lastEventAt.get(key) : -100;
-      if (time - previousEventAt >= 4) {
-        const event = { time: time, vehicleId: a.id, otherId: b.id, label: label, level: level, ttc: ttc };
-        events.unshift(event);
-        events = events.slice(0, 40);
-        lastEventAt.set(key, time);
-        lastReplayAt = time;
+      if (time - previousEventAt >= 10) {
+        const candidate = { time: time, vehicleId: a.id, otherId: b.id, label: label, level: level, ttc: ttc, pairKey: key };
+        if (!selectedEvent || severity(level) > severity(selectedEvent.level)
+          || (severity(level) === severity(selectedEvent.level) && (ttc ?? 99) < (selectedEvent.ttc ?? 99))) {
+          selectedEvent = candidate;
+        }
       }
     }
+  }
+  for (const [key, state] of riskStreaks) if (time - state.time > 0.9) riskStreaks.delete(key);
+  if (selectedEvent && time - lastGlobalEventAt >= 2.5) {
+    events.unshift(selectedEvent);
+    events = events.slice(0, 30);
+    lastEventAt.set(selectedEvent.pairKey, time);
+    lastReplayAt = time;
+    lastGlobalEventAt = time;
   }
 }
 
 function severity(level) { return level === 'danger' ? 2 : level === 'warning' ? 1 : 0; }
 function getColor(object) {
-  if (object.risk.level === 'danger') return '#ff6476';
-  if (object.risk.level === 'warning') return '#ffc164';
-  return '#4ee0d1';
+  if (object.risk.level === 'danger') return '#e11d48';
+  if (object.risk.level === 'warning') return '#d97706';
+  return '#2563eb';
 }
 
 function drawOverlay() {
@@ -467,7 +555,7 @@ function drawOverlay() {
     }
     overlayCtx.restore();
     const scale = overlay.width / 960;
-    const fontSize = Math.max(10, Math.round(12 * scale));
+    const fontSize = Math.max(9, Math.round(11 * scale));
     overlayCtx.font = '600 ' + fontSize + 'px "Noto Sans SC", sans-serif';
     overlayCtx.textBaseline = 'middle';
     for (const object of visibleObjects) {
@@ -481,14 +569,18 @@ function drawOverlay() {
       overlayCtx.strokeRect(x1, y1, x2 - x1, y2 - y1);
       overlayCtx.shadowBlur = 0;
       const riskText = object.risk.level === 'danger' ? ' · 高风险' : object.risk.level === 'warning' ? ' · 预警' : '';
-      const label = 'ID ' + object.id + ' · ' + CLASS_NAMES[object.classId] + riskText;
-      const labelWidth = overlayCtx.measureText(label).width + 12;
+      const speedText = object.speedKmh !== null && object.speedKmh !== undefined
+        ? object.speedKmh.toFixed(1) + ' km/h'
+        : object.pixelSpeed.toFixed(0) + ' px/s';
+      const label = 'ID ' + object.id + ' · ' + CLASS_NAMES[object.classId] + ' · ' + speedText + riskText;
+      const labelWidth = Math.min(overlay.width - 4, overlayCtx.measureText(label).width + 12);
       const labelHeight = fontSize + 9;
       const labelY = Math.max(0, y1 - labelHeight + 2);
+      const labelX = Math.max(2, Math.min(x1, overlay.width - labelWidth - 2));
       overlayCtx.fillStyle = color;
-      overlayCtx.fillRect(x1, labelY, labelWidth, labelHeight);
-      overlayCtx.fillStyle = '#07111b';
-      overlayCtx.fillText(label, x1 + 6, labelY + labelHeight / 2);
+      overlayCtx.fillRect(labelX, labelY, labelWidth, labelHeight);
+      overlayCtx.fillStyle = '#ffffff';
+      overlayCtx.fillText(label, labelX + 6, labelY + labelHeight / 2, labelWidth - 10);
     }
   }
   requestAnimationFrame(drawOverlay);
@@ -562,9 +654,7 @@ function renderEvents() {
     if (!item) return;
     selectedId = item.vehicleId;
     lastReplayAt = item.time;
-    video.currentTime = Math.max(0, item.time - 4);
-    replayUntil = Math.min(video.duration || item.time + 4, item.time + 4);
-    try { await video.play(); } catch (_) { /* user can press play manually */ }
+    startReplay(item.time, item.label + ' · 前后各 5 秒');
     updateSelected();
   }));
 }
