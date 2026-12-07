@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#07111b">
   <title>交通数据分析</title>
-  <link rel="stylesheet" href="app.css">
+  <link rel="stylesheet" href="app-modern.css">
 </head>
 <body>
   <div class="app-shell">
@@ -30,7 +30,7 @@
         <div>
           <div class="eyebrow"><span class="eyebrow-line"></span>交通态势 · 实时分析</div>
           <h1>道路智能监控<span class="heading-dot">.</span></h1>
-          <p>车辆识别、运动趋势研判与风险预警，一屏掌握。</p>
+          <p>识别目标、观察速度与风险趋势</p>
         </div>
         <div class="clock-card">
           <span class="clock-icon">◷</span>
@@ -64,8 +64,8 @@
             <canvas id="overlayCanvas"></canvas>
             <div id="emptyState" class="empty-state">
               <div class="empty-visual"><span class="scan scan-one"></span><span class="scan scan-two"></span><span class="empty-camera">⌖</span></div>
-              <strong>等待载入监控视频</strong>
-              <span>支持 MP4、MOV、AVI 等常见格式</span>
+              <strong>选择一个视频开始分析</strong>
+              <span>目标框显示类别、速度与风险等级</span>
               <label for="videoInput" class="button button-primary empty-import">＋&nbsp; 选择本地视频</label>
             </div>
             <div class="stage-corner corner-tl"></div><div class="stage-corner corner-tr"></div>
@@ -79,10 +79,17 @@
             <div class="video-controls-note"><span class="keyboard-chip">点击检测框</span><span>查看目标详情与局部放大</span></div>
             <div class="video-footer-right"><span id="inferenceRate">推理频率 —</span><span class="footer-divider"></span><span id="videoTime">00:00 / 00:00</span></div>
           </div>
+          <div class="replay-bar" id="replayBar" hidden>
+            <div class="replay-heading"><b>事件片段</b><span id="replayEventLabel">前后各 5 秒</span></div>
+            <button class="button replay-toggle" id="replayToggle" type="button" disabled>播放片段</button>
+            <input id="replaySeek" class="replay-seek" type="range" min="0" max="10" step="0.05" value="0" aria-label="拖动查看事件片段">
+            <span class="replay-clock" id="replayClock">00:00 / 00:00</span>
+            <button class="replay-close" id="replayClose" type="button">结束回放</button>
+          </div>
         </article>
 
         <aside class="panel side-panel">
-          <div class="panel-heading side-heading"><div><h2>风险预警</h2><p>基于目标短时运动的冲突提示</p></div><span class="event-count"><b id="riskBadge">0</b><small>当前</small></span></div>
+          <div class="panel-heading side-heading"><div><h2>风险提示</h2><p>结合目标距离与短时运动方向</p></div><span class="event-count"><b id="riskBadge">0</b><small>当前</small></span></div>
           <div id="riskBanner" class="risk-banner risk-banner-idle"><span class="risk-symbol">✓</span><div><b id="riskBannerTitle">暂无风险预警</b><span id="riskBannerText">载入视频后开始分析目标动态</span></div></div>
           <div class="feed-heading"><span>事件记录</span><span id="eventCountLabel">本次 0 条</span></div>
           <div id="eventFeed" class="event-feed">
@@ -108,10 +115,10 @@
             <div class="selected-topline"><span class="selected-kicker">目标详情</span><span class="selected-id" id="selectedId">未选择</span></div>
             <div class="crop-frame"><canvas id="cropCanvas"></canvas><div id="cropPlaceholder" class="crop-placeholder"><span>⌖</span><small>选择一个目标查看局部放大</small></div></div>
             <div class="selected-info" id="selectedInfo"><span class="muted">尚未选中监控目标</span></div>
-            <button class="button button-replay" id="replayButton" type="button" disabled>↺&nbsp; 回放预警片段 <span>前后各 4 秒</span></button>
+            <button class="button button-replay" id="replayButton" type="button" disabled>↺&nbsp; 回放最近事件 <span>前后各 5 秒</span></button>
           </div>
         </div>
-        <div class="turn-note"><span>速度说明</span>未标定前显示画面像素速度；配置测速区间的实测距离后，车辆通过两条线即可显示 km/h。危险趋势为辅助研判。</div>
+        <div class="turn-note"><span>说明</span>速度会显示在目标框和列表中；标定测速距离后显示 km/h。风险为辅助提示，请结合画面判断。</div>
       </section>
 
       <footer class="page-footer"><span>交通数据分析</span><span><i></i>视频和推理均在浏览器本机处理</span><span id="modelName">正在载入 YOLO26n…</span></footer>
