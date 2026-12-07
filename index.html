@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#07111b">
+  <title>路瞳 · 智能交通监控</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <a class="brand" href="#" aria-label="路瞳首页">
+        <span class="brand-mark"><span></span><span></span><span></span></span>
+        <span><b>路瞳</b><small>ROAD SIGHT · TRAFFIC INTELLIGENCE</small></span>
+      </a>
+      <div class="topbar-right">
+        <span class="local-badge"><i></i>浏览器本地推理</span>
+        <label class="distance-control" title="填写两条测速线之间的实测距离">测速间距<input id="speedDistance" type="number" min="0.1" step="0.1" placeholder="实测米数"><span>m</span></label>
+        <select id="gateAxis" class="button button-quiet gate-select" aria-label="测速线方向" title="按车辆运动方向选择测速线"><option value="y">横向线 · 测上下行</option><option value="x">竖向线 · 测左右行</option></select>
+        <button id="applySpeed" class="button button-quiet" type="button">标定</button>
+        <button id="demoButton" class="button button-quiet" type="button">加载示例视频</button>
+        <label class="button button-primary" for="videoInput"><span class="plus">＋</span>导入视频</label>
+        <input id="videoInput" class="visually-hidden" type="file" accept="video/*">
+      </div>
+    </header>
+
+    <main>
+      <section class="page-heading">
+        <div>
+          <div class="eyebrow"><span class="eyebrow-line"></span>交通态势 · 实时分析</div>
+          <h1>道路智能监控<span class="heading-dot">.</span></h1>
+          <p>车辆识别、运动趋势研判与风险预警，一屏掌握。</p>
+        </div>
+        <div class="clock-card">
+          <span class="clock-icon">◷</span>
+          <div><b id="clock">--:--:--</b><small id="dateText">本地监控工作站</small></div>
+        </div>
+      </section>
+
+      <section class="metrics" aria-label="监控概况">
+        <article class="metric-card">
+          <div class="metric-icon icon-cyan">◉</div><div class="metric-copy"><span>当前识别目标</span><b id="metricObjects">0</b></div><span class="metric-foot">个目标</span>
+        </article>
+        <article class="metric-card">
+          <div class="metric-icon icon-red">⌁</div><div class="metric-copy"><span>风险目标</span><b id="metricRisk">0</b></div><span class="metric-foot">需关注</span>
+        </article>
+        <article class="metric-card">
+          <div class="metric-icon icon-amber">◷</div><div class="metric-copy"><span>累计预警事件</span><b id="metricEvents">0</b></div><span class="metric-foot">本次监控</span>
+        </article>
+        <article class="metric-card metric-status-card">
+          <div class="metric-icon icon-green">⌁</div><div class="metric-copy"><span>分析状态</span><b id="metricStatus">等待视频</b></div><span class="status-pulse" id="statusPulse"></span>
+        </article>
+      </section>
+
+      <section class="monitor-grid">
+        <article class="panel video-panel">
+          <div class="panel-heading">
+            <div><div class="panel-title-row"><span class="live-tag"><i></i><span id="liveLabel">待机</span></span><h2>监控画面</h2></div><p id="videoName">导入视频，或加载项目示例</p></div>
+            <div class="video-tools"><span class="model-tag"><span class="model-dot"></span>YOLO 目标检测</span><button id="clearSelection" class="icon-button" title="取消目标选中" type="button">⌕</button></div>
+          </div>
+          <div id="videoStage" class="video-stage empty-stage">
+            <video id="monitorVideo" playsinline muted controls></video>
+            <canvas id="overlayCanvas"></canvas>
+            <div id="emptyState" class="empty-state">
+              <div class="empty-visual"><span class="scan scan-one"></span><span class="scan scan-two"></span><span class="empty-camera">⌖</span></div>
+              <strong>等待载入监控视频</strong>
+              <span>支持 MP4、MOV、AVI 等常见格式</span>
+              <label for="videoInput" class="button button-primary empty-import">＋&nbsp; 选择本地视频</label>
+            </div>
+            <div class="stage-corner corner-tl"></div><div class="stage-corner corner-tr"></div>
+            <div class="stage-corner corner-bl"></div><div class="stage-corner corner-br"></div>
+            <div class="stage-hud hud-top-left"><span class="hud-dot"></span>道路监控 / 视频分析</div>
+            <div class="stage-hud hud-top-right" id="frameClock">00:00:00</div>
+            <div class="stage-hud hud-bottom-left" id="frameResolution">等待视频源</div>
+            <div class="stage-hud hud-bottom-right">AI 辅助研判</div>
+          </div>
+          <div class="video-footer">
+            <div class="video-controls-note"><span class="keyboard-chip">点击检测框</span><span>查看目标详情与局部放大</span></div>
+            <div class="video-footer-right"><span id="inferenceRate">推理频率 —</span><span class="footer-divider"></span><span id="videoTime">00:00 / 00:00</span></div>
+          </div>
+        </article>
+
+        <aside class="panel side-panel">
+          <div class="panel-heading side-heading"><div><h2>风险预警</h2><p>基于目标短时运动的冲突提示</p></div><span class="event-count"><b id="riskBadge">0</b><small>当前</small></span></div>
+          <div id="riskBanner" class="risk-banner risk-banner-idle"><span class="risk-symbol">✓</span><div><b id="riskBannerTitle">暂无风险预警</b><span id="riskBannerText">载入视频后开始分析目标动态</span></div></div>
+          <div class="feed-heading"><span>事件记录</span><span id="eventCountLabel">本次 0 条</span></div>
+          <div id="eventFeed" class="event-feed">
+            <div class="feed-empty"><span>◌</span><b>还没有预警事件</b><small>检测到风险时将在这里显示</small></div>
+          </div>
+          <div class="side-footnote"><span>ⓘ</span><span>风险为二维画面运动估计，用于辅助观察，不代表碰撞概率或违法判定。</span></div>
+        </aside>
+      </section>
+
+      <section class="panel detail-panel">
+        <div class="panel-heading detail-heading">
+          <div><h2>目标与运动趋势</h2><p>点击画面检测框或列表行，查看对象放大画面和运动信息</p></div>
+          <div class="legend"><span><i class="legend-dot legend-safe"></i>正常</span><span><i class="legend-dot legend-warn"></i>预警</span><span><i class="legend-dot legend-danger"></i>高风险</span></div>
+        </div>
+        <div class="detail-content">
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>目标</th><th>类别</th><th>速度</th><th>画面方向</th><th>运动状态</th><th>危险趋势</th><th>置信度</th></tr></thead>
+              <tbody id="objectRows"><tr class="table-empty-row"><td colspan="7"><span>◎</span>播放视频后，识别结果会显示在这里</td></tr></tbody>
+            </table>
+          </div>
+          <div class="selected-card" id="selectedCard">
+            <div class="selected-topline"><span class="selected-kicker">目标详情</span><span class="selected-id" id="selectedId">未选择</span></div>
+            <div class="crop-frame"><canvas id="cropCanvas"></canvas><div id="cropPlaceholder" class="crop-placeholder"><span>⌖</span><small>选择一个目标查看局部放大</small></div></div>
+            <div class="selected-info" id="selectedInfo"><span class="muted">尚未选中监控目标</span></div>
+            <button class="button button-replay" id="replayButton" type="button" disabled>↺&nbsp; 回放预警片段 <span>前后各 4 秒</span></button>
+          </div>
+        </div>
+        <div class="turn-note"><span>速度说明</span>未标定前显示画面像素速度；配置测速区间的实测距离后，车辆通过两条线即可显示 km/h。危险趋势为辅助研判。</div>
+      </section>
+
+      <footer class="page-footer"><span>路瞳 · 智能交通监控</span><span><i></i>视频和推理均在浏览器本机处理</span><span id="modelName">正在载入 YOLO26n…</span></footer>
+    </main>
+  </div>
+  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.min.js"></script>
+  <script src="app.js" defer></script>
+</body>
+</html>
