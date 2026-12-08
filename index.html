@@ -143,10 +143,25 @@
         const candidate = window.ortCdnCandidates[index++];
         setMessage('正在连接推理运行库（镜像 ' + index + '/' + window.ortCdnCandidates.length + '）…');
         const script = document.createElement('script');
+        let settled = false;
+        const fallback = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timeout);
+          script.remove();
+          loadNext();
+        };
+        const timeout = setTimeout(fallback, 12000);
         script.src = candidate.script;
         script.async = true;
-        script.onload = () => { window.ortBaseUrl = candidate.base; resolve(); };
-        script.onerror = loadNext;
+        script.onload = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timeout);
+          window.ortBaseUrl = candidate.base;
+          resolve();
+        };
+        script.onerror = fallback;
         document.head.appendChild(script);
       };
       loadNext();
