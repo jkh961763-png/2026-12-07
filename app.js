@@ -21,11 +21,13 @@ const ORT_CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/';
 const CLASS_NAMES = { 0: '行人', 1: '自行车', 2: '小汽车', 3: '摩托车', 5: '公交车', 7: '卡车' };
 const KEEP_CLASSES = new Set(Object.keys(CLASS_NAMES).map(Number));
 const VEHICLE_CLASSES = new Set([2, 3, 5, 7]);
-const DETECTION_CONFIDENCE = 0.38;
+const DETECTION_CONFIDENCE = 0.3;
 const DETECTION_NMS_IOU = 0.5;
 const TARGET_INFERENCE_INTERVAL_MS = 0;
-const MAX_BOX_PREDICTION_SECONDS = 0.6;
-const MAX_INTERVAL_SPEED_KMH = 160;
+const MAX_BOX_PREDICTION_SECONDS = 0.9;
+const MAX_TRACK_COAST_SECONDS = 0.48;
+const MAX_INTERVAL_SPEED_KMH = 120;
+const DEFAULT_GATE_DISTANCE_M = 6;
 const GATE_RATIOS = [0.43, 0.64];
 const tracks = new Map();
 let visibleObjects = [];
@@ -39,7 +41,7 @@ let replayRange = null;
 let lastReplayAt = null;
 let lastInferenceTime = 0;
 let measuredInferenceFps = 0;
-let gateDistance = null;
+let gateDistance = DEFAULT_GATE_DISTANCE_M;
 let inferenceSession = null;
 let inferenceBackend = 'wasm';
 let slowModelLoadTimer = null;
@@ -148,36 +150,6 @@ byId('videoInput').addEventListener('change', async (event) => {
 
 byId('demoButton').addEventListener('click', async () => {
   await setVideoSource('CASE.mp4', '案例视频 · CASE', false);
-});
-
-byId('applySpeed').addEventListener('click', () => {
-  const raw = byId('speedDistance').value.trim();
-  const distance = raw ? Number(raw) : null;
-  if (raw && (!Number.isFinite(distance) || distance <= 0)) {
-    byId('speedDistance').focus();
-    return;
-  }
-  gateDistance = distance;
-  if (distance) localStorage.setItem('roadSightGateDistance', String(distance));
-  else localStorage.removeItem('roadSightGateDistance');
-  for (const track of tracks.values()) {
-    track.gateCross = null;
-    track.speedKmh = null;
-    track.gateState = 'waiting';
-  }
-  byId('applySpeed').textContent = distance ? '已标定' : '标定';
-  renderObjects();
-  updateSelected();
-});
-
-byId('gateAxis').addEventListener('change', () => {
-  for (const track of tracks.values()) {
-    track.gateCross = null;
-    track.speedKmh = null;
-    track.gateState = 'waiting';
-  }
-  renderObjects();
-  updateSelected();
 });
 
 byId('clearSelection').addEventListener('click', () => {
@@ -295,19 +267,88 @@ function preprocessFrame() {
 
 function inferDetections(output, transform) {
   const data = output.data;
-  const count = output.dims.length >= 3 ? output.dims[1] : Math.floor(data.length / 6);
+  const dims = output.dims || [];
+  let count;
+  let featureCount;
+  let readValue;
+  let endToEnd = false;
+  if (dims.length === 3 && dims[2] === 6) {
+    count = dims[1];
+    featureCount = 6;
+    endToEnd = true;
+    readValue = (row, feature) => data[row * 6 + feature];
+  } else if (dims.length === 3 && dims[1] === 6) {
+    count = dims[2];
+    featureCount = 6;
+    endToEnd = true;
+    readValue = (row, feature) => data[feature * count + row];
+  } else if (dims.length === 3 && dims[2] >= 5 && dims[2] <= 100) {
+    count = dims[1];
+    featureCount = dims[2];
+    readValue = (row, feature) => data[row * featureCount + feature];
+  } else if (dims.length === 3 && dims[1] >= 5 && dims[1] <= 100) {
+    count = dims[2];
+    featureCount = dims[1];
+    readValue = (row, feature) => data[feature * count + row];
+  } else {
+    count = Math.floor(data.length / 6);
+    featureCount = 6;
+    endToEnd = true;
+    readValue = (row, feature) => data[row * 6 + feature];
+  }
   const result = [];
   for (let i = 0; i < count; i += 1) {
-    const offset = i * 6;
-    const confidence = data[offset + 4];
-    const classId = Math.round(data[offset + 5]);
+    let x1;
+    let y1;
+    let x2;
+    let y2;
+    let confidence;
+    let classId;
+    if (endToEnd) {
+      x1 = readValue(i, 0);
+      y1 = readValue(i, 1);
+      x2 = readValue(i, 2);
+      y2 = readValue(i, 3);
+      confidence = readValue(i, 4);
+      classId = Math.round(readValue(i, 5));
+    } else {
+      const cx = readValue(i, 0);
+      const cy = readValue(i, 1);
+      const width = readValue(i, 2);
+      const height = readValue(i, 3);
+      confidence = -Infinity;
+      classId = -1;
+      const classStart = featureCount === 85 ? 5 : 4;
+      const objectness = featureCount === 85 ? readValue(i, 4) : 1;
+      for (let classIndex = classStart; classIndex < featureCount; classIndex += 1) {
+        const score = readValue(i, classIndex) * objectness;
+        if (score > confidence) {
+          confidence = score;
+          classId = classIndex - classStart;
+        }
+      }
+      x1 = cx - width / 2;
+      y1 = cy - height / 2;
+      x2 = cx + width / 2;
+      y2 = cy + height / 2;
+    }
     if (confidence < DETECTION_CONFIDENCE || !KEEP_CLASSES.has(classId)) continue;
-    const x1 = Math.max(0, Math.min(captureCanvas.width, (data[offset] - transform.left) / transform.scale));
-    const y1 = Math.max(0, Math.min(captureCanvas.height, (data[offset + 1] - transform.top) / transform.scale));
-    const x2 = Math.max(0, Math.min(captureCanvas.width, (data[offset + 2] - transform.left) / transform.scale));
-    const y2 = Math.max(0, Math.min(captureCanvas.height, (data[offset + 3] - transform.top) / transform.scale));
-    if (x2 - x1 < 4 || y2 - y1 < 4) continue;
-    result.push({ classId: classId, confidence: confidence, box: [x1, y1, x2, y2] });
+    if (![x1, y1, x2, y2, confidence].every(Number.isFinite) || x2 <= x1 || y2 <= y1) continue;
+    const coords = [x1, y1, x2, y2];
+    if (Math.max(...coords.map((value) => Math.abs(value))) <= 2) {
+      x1 *= 640; y1 *= 640; x2 *= 640; y2 *= 640;
+    }
+    const centerX = (x1 + x2) / 2;
+    const centerY = (y1 + y2) / 2;
+    const contentRight = transform.left + captureCanvas.width * transform.scale;
+    const contentBottom = transform.top + captureCanvas.height * transform.scale;
+    if (centerX < transform.left || centerX > contentRight || centerY < transform.top || centerY > contentBottom) continue;
+    const mappedX1 = Math.max(0, Math.min(captureCanvas.width, (x1 - transform.left) / transform.scale));
+    const mappedY1 = Math.max(0, Math.min(captureCanvas.height, (y1 - transform.top) / transform.scale));
+    const mappedX2 = Math.max(0, Math.min(captureCanvas.width, (x2 - transform.left) / transform.scale));
+    const mappedY2 = Math.max(0, Math.min(captureCanvas.height, (y2 - transform.top) / transform.scale));
+    if (mappedX2 - mappedX1 < 4 || mappedY2 - mappedY1 < 4) continue;
+    result.push({ classId: classId, confidence: confidence, box: [mappedX1, mappedY1, mappedX2, mappedY2] });
   }
   const sorted = result.sort((a, b) => b.confidence - a.confidence);
   const selected = [];
@@ -396,38 +437,59 @@ function updateTracks(detections, time) {
   }
   lastVideoTimestamp = time;
   const active = Array.from(tracks.values()).filter((track) => time - track.lastSeen < 1.2);
-  const used = new Set();
+  const usedTracks = new Set();
+  const matchedDetections = new Map();
   const objects = [];
   const diagonal = Math.hypot(captureCanvas.width, captureCanvas.height);
 
-  for (const detection of detections) {
-    const center = boxCenter(detection.box);
-    let best = null;
-    let bestScore = -Infinity;
+  // Score every plausible detection/track pair first, then assign the strongest pairs.
+  // This avoids detection-order bias when two same-class vehicles pass close together.
+  const candidates = [];
+  for (let detectionIndex = 0; detectionIndex < detections.length; detectionIndex += 1) {
+    const detection = detections[detectionIndex];
     for (const track of active) {
-      if (used.has(track.id) || track.classId !== detection.classId) continue;
-      const elapsed = Math.max(0, Math.min(0.6, time - track.lastSeen));
+      if (track.classId !== detection.classId) continue;
+      const elapsed = Math.max(0, Math.min(0.8, time - track.lastSeen));
       const predictedBox = shiftBox(track.box, track.vx * elapsed, track.vy * elapsed);
+      const detectionCenter = boxCenter(detection.box);
       const predictedCenter = boxCenter(predictedBox);
-      const distance = Math.hypot(center[0] - predictedCenter[0], center[1] - predictedCenter[1]);
+      const distance = Math.hypot(detectionCenter[0] - predictedCenter[0], detectionCenter[1] - predictedCenter[1]);
       const iou = boxIoU(predictedBox, detection.box);
-      const distanceLimit = Math.max(diagonal * 0.045, Math.min(diagonal * 0.13, 24 + track.pixelSpeed * elapsed));
+      const trackSize = Math.hypot(track.box[2] - track.box[0], track.box[3] - track.box[1]);
+      const detectionSize = Math.hypot(detection.box[2] - detection.box[0], detection.box[3] - detection.box[1]);
+      const trackArea = Math.max(1, (track.box[2] - track.box[0]) * (track.box[3] - track.box[1]));
+      const detectionArea = Math.max(1, (detection.box[2] - detection.box[0]) * (detection.box[3] - detection.box[1]));
+      const areaRatio = detectionArea / trackArea;
+      if (areaRatio < 0.18 || areaRatio > 5.5) continue;
+      const distanceLimit = Math.min(diagonal * 0.16, Math.max(20, track.pixelSpeed * elapsed + Math.max(trackSize, detectionSize) * 0.9));
       if (iou < 0.02 && distance > distanceLimit) continue;
       const distanceScore = Math.max(0, 1 - distance / Math.max(1, distanceLimit));
-      const score = iou * 0.72 + distanceScore * 0.28;
-      if (score > bestScore) { best = track; bestScore = score; }
+      const sizeScore = Math.exp(-Math.abs(Math.log(areaRatio)));
+      candidates.push({ detectionIndex: detectionIndex, track: track, score: iou * 0.55 + distanceScore * 0.3 + sizeScore * 0.15 });
     }
+  }
+  candidates.sort((a, b) => b.score - a.score);
+  for (const candidate of candidates) {
+    if (candidate.score < 0.2 || usedTracks.has(candidate.track.id) || matchedDetections.has(candidate.detectionIndex)) continue;
+    usedTracks.add(candidate.track.id);
+    matchedDetections.set(candidate.detectionIndex, candidate.track);
+  }
+
+  for (let detectionIndex = 0; detectionIndex < detections.length; detectionIndex += 1) {
+    const detection = detections[detectionIndex];
+    const center = boxCenter(detection.box);
+    let best = matchedDetections.get(detectionIndex);
     if (!best) {
       best = {
         id: nextTrackId++, classId: detection.classId, box: detection.box,
         confidence: detection.confidence, history: [], gateHistory: [], hits: 0, createdAt: time, lastSeen: time,
-        pixelSpeed: 0, speedKmh: null, gateCross: null, gateState: 'waiting', direction: '方向分析中',
-        trend: '正在观察', intention: '持续观察', risk: { level: 'safe', label: '暂无风险' },
-        vx: 0, vy: 0
+        pixelSpeed: 0, speedKmh: null, gateCross: null, gateState: 'waiting', gateAxis: null, gateProcessedTime: null, isPredicted: false,
+        direction: '方向分析中', trend: '正在观察', intention: '持续观察',
+        risk: { level: 'safe', label: '暂无风险' }, vx: 0, vy: 0
       };
       tracks.set(best.id, best);
     }
-    used.add(best.id);
+    best.isPredicted = false;
     best.box = detection.box.slice();
     best.confidence = detection.confidence;
     best.lastSeen = time;
@@ -437,9 +499,9 @@ function updateTracks(detections, time) {
     if (!last || time - last.time >= 0.08) best.history.push({ time: time, x: center[0], y: center[1] });
     best.history = best.history.filter((point) => time - point.time <= 1.7).slice(-12);
     const gateLast = best.gateHistory[best.gateHistory.length - 1];
-    if (!gateLast || time - gateLast.time >= 0.08) {
+    if (!gateLast || time - gateLast.time >= 0.05) {
       best.gateHistory.push({ time: time, x: center[0], y: detection.box[3] });
-      if (best.gateHistory.length > 2) best.gateHistory.shift();
+      best.gateHistory = best.gateHistory.filter((point) => time - point.time <= 3).slice(-48);
     }
     updateMotion(best);
     updateGateSpeed(best);
@@ -447,7 +509,12 @@ function updateTracks(detections, time) {
   }
 
   for (const [id, track] of tracks) {
-    if (time - track.lastSeen > 1.2) tracks.delete(id);
+    const age = time - track.lastSeen;
+    if (age > 1.2) tracks.delete(id);
+    else if (!usedTracks.has(id) && age > 0 && age <= MAX_TRACK_COAST_SECONDS) {
+      track.isPredicted = true;
+      objects.push(track);
+    }
   }
   if (selectedId !== null && !tracks.has(selectedId)) selectedId = null;
   return objects;
@@ -464,6 +531,7 @@ function updateMotion(track) {
   track.vx = samples.reduce((sum, point) => sum + (point.time - meanTime) * (point.x - meanX), 0) / variance;
   track.vy = samples.reduce((sum, point) => sum + (point.time - meanTime) * (point.y - meanY), 0) / variance;
   track.pixelSpeed = Math.hypot(track.vx, track.vy);
+  if (!track.gateAxis && track.history.length >= 3) track.gateAxis = Math.abs(track.vy) >= Math.abs(track.vx) ? 'y' : 'x';
   if (Math.abs(track.vx) > Math.abs(track.vy) * 1.25) track.direction = track.vx > 0 ? '向右行驶' : '向左行驶';
   else track.direction = track.vy > 0 ? '向下行驶' : '向上行驶';
 
@@ -481,66 +549,64 @@ function updateMotion(track) {
 }
 
 function updateGateSpeed(track) {
-  if (!gateDistance || !VEHICLE_CLASSES.has(track.classId) || track.gateHistory.length < 2) return;
-  if (track.hits < 3 || track.confidence < 0.45) {
-    track.speedKmh = null;
-    track.gateCross = null;
-    track.gateState = 'invalid';
-    return;
-  }
-  const current = track.gateHistory[track.gateHistory.length - 1];
-  const previous = track.gateHistory[track.gateHistory.length - 2];
-  const frameGap = current.time - previous.time;
-  if (!(frameGap > 0) || frameGap > 0.4) {
-    track.speedKmh = null;
-    track.gateCross = null;
-    track.gateState = 'invalid';
-    return;
-  }
-  const axis = byId('gateAxis').value;
-  const before = axis === 'y' ? previous.y : previous.x;
-  const after = axis === 'y' ? current.y : current.x;
+  if (!VEHICLE_CLASSES.has(track.classId) || !track.gateAxis || track.gateHistory.length < 2) return;
+  const axis = track.gateAxis;
   const span = axis === 'y' ? captureCanvas.height : captureCanvas.width;
-  const direction = Math.sign(after - before);
-  if (!direction || Math.abs(after - before) < 0.001) return;
-  const crossings = [];
-  for (let i = 0; i < GATE_RATIOS.length; i += 1) {
-    const line = span * GATE_RATIOS[i];
-    if ((before - line) * (after - line) > 0) continue;
-    const fraction = (line - before) / (after - before);
-    crossings.push({ index: i, time: previous.time + fraction * frameGap });
+  let startIndex = 1;
+  if (Number.isFinite(track.gateProcessedTime)) {
+    const nextIndex = track.gateHistory.findIndex((point, index) => index > 0 && point.time > track.gateProcessedTime + 1e-6);
+    startIndex = nextIndex < 0 ? track.gateHistory.length : nextIndex;
   }
-  if (crossings.length > 1) {
-    track.speedKmh = null;
-    track.gateCross = null;
-    track.gateState = 'invalid';
-    return;
-  }
-  if (!crossings.length) return;
+  for (let sampleIndex = startIndex; sampleIndex < track.gateHistory.length; sampleIndex += 1) {
+    const previous = track.gateHistory[sampleIndex - 1];
+    const current = track.gateHistory[sampleIndex];
+    const frameGap = current.time - previous.time;
+    track.gateProcessedTime = current.time;
+    if (!(frameGap > 0) || frameGap > 0.9) {
+      track.gateCross = null;
+      track.speedKmh = null;
+      track.gateState = 'waiting';
+      continue;
+    }
+    if (track.gateCross && current.time - track.gateCross.time > 3) {
+      track.gateCross = null;
+      track.gateState = 'waiting';
+    }
+    const before = axis === 'y' ? previous.y : previous.x;
+    const after = axis === 'y' ? current.y : current.x;
+    const direction = Math.sign(after - before);
+    if (!direction || Math.abs(after - before) < 0.001) continue;
+    const crossings = [];
+    for (let i = 0; i < GATE_RATIOS.length; i += 1) {
+      const line = span * GATE_RATIOS[i];
+      const crossed = (before < line && after >= line) || (before > line && after <= line);
+      if (!crossed) continue;
+      const fraction = (line - before) / (after - before);
+      crossings.push({ index: i, time: previous.time + fraction * frameGap });
+    }
+    crossings.sort((a, b) => a.time - b.time);
+    for (const crossing of crossings) {
+      const event = { ...crossing, direction: direction, frameGap: frameGap };
+      const first = track.gateCross;
+      if (!first || first.index === event.index || first.direction !== direction || event.time <= first.time) {
+        track.gateCross = event;
+        track.gateState = 'one-gate';
+        continue;
+      }
 
-  const crossing = { ...crossings[0], direction, frameGap };
-  const first = track.gateCross;
-  if (!first || first.index === crossing.index || first.direction !== direction || crossing.time <= first.time) {
-    track.gateCross = crossing;
-    track.speedKmh = null;
-    track.gateState = 'one-gate';
-    return;
+      const seconds = event.time - first.time;
+      const speed = gateDistance / seconds * 3.6;
+      const reliableSamples = track.hits >= 4 && track.confidence >= DETECTION_CONFIDENCE;
+      if (seconds <= 0 || !reliableSamples || !Number.isFinite(speed) || speed > MAX_INTERVAL_SPEED_KMH) {
+        track.speedKmh = null;
+        track.gateState = 'invalid';
+      } else {
+        track.speedKmh = speed;
+        track.gateState = 'measured';
+      }
+      track.gateCross = null;
+    }
   }
-
-  const seconds = crossing.time - first.time;
-  const minSeconds = gateDistance * 3.6 / MAX_INTERVAL_SPEED_KMH;
-  const timingUncertainty = (first.frameGap + crossing.frameGap) / 2;
-  if (seconds < minSeconds || seconds <= 0 || timingUncertainty > seconds * 0.3) {
-    track.speedKmh = null;
-    track.gateCross = null;
-    track.gateState = 'invalid';
-    return;
-  }
-
-  const speed = gateDistance / seconds * 3.6;
-  track.speedKmh = Number.isFinite(speed) && speed <= MAX_INTERVAL_SPEED_KMH ? speed : null;
-  track.gateCross = null;
-  track.gateState = track.speedKmh === null ? 'invalid' : 'measured';
 }
 
 function analyzeRisk(objects, time) {
@@ -551,6 +617,7 @@ function analyzeRisk(objects, time) {
     for (let j = i + 1; j < objects.length; j += 1) {
       const a = objects[i];
       const b = objects[j];
+      if (a.isPredicted || b.isPredicted) continue;
       if (!(VEHICLE_CLASSES.has(a.classId) || VEHICLE_CLASSES.has(b.classId))) continue;
       if (a.history.length < 4 || b.history.length < 4) continue;
       const aHistory = a.history[a.history.length - 1].time - a.history[0].time;
@@ -630,16 +697,27 @@ function drawOverlay() {
     overlayCtx.strokeStyle = 'rgba(255,193,100,.82)';
     overlayCtx.fillStyle = 'rgba(255,193,100,.95)';
     overlayCtx.lineWidth = 2;
-    const axis = byId('gateAxis').value;
+    overlayCtx.setLineDash([]);
     for (let i = 0; i < GATE_RATIOS.length; i += 1) {
-      const pos = (axis === 'y' ? overlay.height : overlay.width) * GATE_RATIOS[i];
+      const y = overlay.height * GATE_RATIOS[i];
+      const x = overlay.width * GATE_RATIOS[i];
+      overlayCtx.globalAlpha = 0.76;
       overlayCtx.beginPath();
-      if (axis === 'y') { overlayCtx.moveTo(0, pos); overlayCtx.lineTo(overlay.width, pos); }
-      else { overlayCtx.moveTo(pos, 0); overlayCtx.lineTo(pos, overlay.height); }
+      overlayCtx.moveTo(0, y);
+      overlayCtx.lineTo(overlay.width, y);
       overlayCtx.stroke();
+      overlayCtx.globalAlpha = 0.28;
+      overlayCtx.setLineDash([5, 5]);
+      overlayCtx.beginPath();
+      overlayCtx.moveTo(x, 0);
+      overlayCtx.lineTo(x, overlay.height);
+      overlayCtx.stroke();
+      overlayCtx.setLineDash([]);
+      overlayCtx.globalAlpha = 0.95;
       overlayCtx.font = '12px sans-serif';
-      overlayCtx.fillText('测速线 ' + (i === 0 ? 'A' : 'B'), axis === 'y' ? 8 : pos + 5, axis === 'y' ? Math.max(14, pos - 5) : 16);
+      overlayCtx.fillText('测速线 ' + (i === 0 ? 'A' : 'B'), 8, Math.max(14, y - 5));
     }
+    overlayCtx.globalAlpha = 1;
     overlayCtx.restore();
     const scale = overlay.width / 960;
     const fontSize = Math.max(9, Math.round(11 * scale));
@@ -754,13 +832,12 @@ function updateSelected() {
   }
   const speed = formatSpeedKmh(object);
   const speedLabel = Number.isFinite(object.speedKmh) ? '区间均速 ' + speed : '区间均速 — km/h';
-  let speedStatus = '等待车辆通过测速线 A';
-  if (!gateDistance) speedStatus = '填写两条测速线间距后启用';
-  else if (object.gateState === 'one-gate') speedStatus = '已过一条测速线，等待另一条';
-  else if (object.gateState === 'invalid') speedStatus = '本次数据无效，请检查框、方向和间距';
+  let speedStatus = '等待车辆通过横道测速区';
+  if (object.gateState === 'one-gate') speedStatus = '已过一条测速线，等待另一条';
+  else if (object.gateState === 'invalid') speedStatus = '速度超出可信范围或追踪采样不足';
   else if (object.gateState === 'measured') speedStatus = '车辆已通过两条测速线';
   byId('selectedInfo').innerHTML = '<b>' + CLASS_NAMES[object.classId] + '</b><span>' + speedLabel + '</span><span>' + speedStatus + '</span><span>' + object.direction + '</span><span>' + object.intention + '</span><span>风险：' + object.risk.label + '</span>';
-  const [x1, y1, x2, y2] = object.box;
+  const [x1, y1, x2, y2] = getDisplayBox(object);
   const marginX = Math.max(12, (x2 - x1) * 0.25);
   const marginY = Math.max(12, (y2 - y1) * 0.25);
   const sx = Math.max(0, x1 - marginX);
@@ -800,12 +877,6 @@ async function boot() {
   tickClock();
   setInterval(tickClock, 1000);
   setInterval(updateVideoTime, 300);
-  const savedDistance = Number(localStorage.getItem('roadSightGateDistance'));
-  if (savedDistance > 0) {
-    gateDistance = savedDistance;
-    byId('speedDistance').value = String(savedDistance);
-    byId('applySpeed').textContent = '已标定';
-  }
   if (!window.ort) {
     byId('modelName').textContent = '无法载入推理组件：请检查网络';
     setStatus('模型加载失败', false);
