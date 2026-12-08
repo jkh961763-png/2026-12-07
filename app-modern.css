@@ -35,9 +35,6 @@ button { color: inherit; }
 .topbar-right { display: flex; align-items: center; justify-content: flex-end; gap: 8px; min-width: 0; }
 .local-badge { display: inline-flex; align-items: center; gap: 6px; margin-right: 5px; padding: 7px 10px; border-radius: 20px; color: #436177; background: #eaf8f5; font-size: 10px; white-space: nowrap; }
 .local-badge i, .page-footer i { width: 6px; height: 6px; border-radius: 50%; background: var(--green); }
-.distance-control { display: flex; align-items: center; gap: 5px; color: var(--muted); font-size: 10px; white-space: nowrap; }
-.distance-control input { width: 76px; height: 32px; padding: 0 8px; color: var(--text); border: 1px solid var(--line); background: #fff; border-radius: 7px; outline: none; }
-.distance-control input:focus { border-color: #83b4ff; box-shadow: 0 0 0 3px #eaf2ff; }
 .button { height: 34px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 0 12px; border: 1px solid transparent; border-radius: 7px; cursor: pointer; font-size: 11px; font-weight: 650; white-space: nowrap; transition: .16s ease; }
 .button:hover:not(:disabled) { transform: translateY(-1px); filter: brightness(1.02); }
 .button:disabled { opacity: .45; cursor: not-allowed; }
@@ -45,6 +42,21 @@ button { color: inherit; }
 .button-primary { color: #fff; background: linear-gradient(135deg, #2563eb, #0ea5e9); box-shadow: 0 4px 10px rgba(37, 99, 235, .16); }
 .plus { font-size: 17px; line-height: 0; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); }
+.calibration-dialog { width: min(410px, calc(100vw - 28px)); padding: 0; border: 1px solid #dbe5f0; border-radius: 14px; color: var(--text); background: #fff; box-shadow: 0 22px 70px rgba(9, 22, 42, .3); }
+.calibration-dialog::backdrop { background: rgba(7, 17, 30, .56); backdrop-filter: blur(2px); }
+.calibration-form { padding: 19px; }
+.calibration-title { display: flex; align-items: center; justify-content: space-between; font-size: 15px; }
+.dialog-close { width: 27px; height: 27px; border: 0; border-radius: 7px; color: #718096; background: #f1f5f9; cursor: pointer; font-size: 19px; }
+.calibration-form p { margin: 10px 0 15px; color: var(--muted); font-size: 11px; line-height: 1.7; }
+.calibration-form label { color: #334155; font-size: 10px; font-weight: 700; }
+.calibration-distance { display: flex; align-items: center; gap: 8px; margin-top: 6px; color: var(--muted); }
+.calibration-distance input { width: 100%; height: 38px; padding: 0 10px; border: 1px solid var(--line); border-radius: 8px; color: var(--text); background: #fff; outline: none; }
+.calibration-distance input:focus { border-color: #83b4ff; box-shadow: 0 0 0 3px #eaf2ff; }
+.calibration-error { display: block; min-height: 16px; padding-top: 3px; color: var(--red); font-size: 9px; }
+.calibration-actions { display: flex; justify-content: flex-end; gap: 7px; margin-top: 6px; }
+.calibration-hint { position: absolute; z-index: 5; top: 38px; left: 50%; display: flex; align-items: center; gap: 10px; max-width: calc(100% - 24px); padding: 8px 11px; transform: translateX(-50%); border: 1px solid rgba(255,255,255,.24); border-radius: 8px; color: #fff; background: rgba(12, 27, 42, .88); box-shadow: 0 4px 16px rgba(0,0,0,.2); font-size: 10px; white-space: nowrap; }
+.calibration-hint[hidden] { display: none; }
+.calibration-hint button { padding: 3px 7px; border: 0; border-radius: 5px; color: #fff; background: rgba(255,255,255,.16); cursor: pointer; font-size: 9px; }
 
 main { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 9px; padding-top: 9px; }
 .page-heading { flex: none; min-height: 54px; display: flex; align-items: center; justify-content: space-between; gap: 14px; }
@@ -208,7 +220,6 @@ tbody tr.object-row:hover, tbody tr.object-row.selected { background: #edf5ff; }
   .app-shell { padding-inline: 14px; }
   .monitor-grid { grid-template-columns: minmax(0,1.5fr) minmax(250px,.8fr); }
   .detail-content { grid-template-columns: minmax(0,1fr) 205px; }
-  .distance-control { display: none; }
 }
 @media (max-width: 780px) {
   html, body { height: auto; min-height: 100%; }
@@ -217,7 +228,6 @@ tbody tr.object-row:hover, tbody tr.object-row.selected { background: #edf5ff; }
   .brand small, .local-badge { display: none; }
   .topbar-right { flex-wrap: wrap; gap: 6px; }
   .button { height: 31px; padding-inline: 9px; font-size: 9px; }
-  .gate-select { max-width: 112px; }
   main { gap: 9px; }
   .page-heading { min-height: 45px; }
   h1 { font-size: 19px; }
