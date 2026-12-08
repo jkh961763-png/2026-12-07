@@ -192,6 +192,7 @@ tbody tr.object-row:hover, tbody tr.object-row.selected { background: #edf5ff; }
 .page-footer span:last-child { color: #66758b; font-size: 8px; }
 .page-footer #modelName { color: #66758b; font-size: 8px; text-align: right; overflow-wrap: anywhere; }
 .model-retry { height: 23px; padding: 0 8px; font-size: 8px; }
+#retryModel[hidden] { display: none; }
 
 .replay-bar { flex: none; display: grid; grid-template-columns: auto auto minmax(70px,1fr) auto auto; align-items: center; gap: 9px; margin-top: 7px; padding: 7px 9px; border: 1px solid #cfe0fb; border-radius: 8px; background: #f1f6ff; }
 .replay-heading { display: flex; flex-direction: column; gap: 2px; white-space: nowrap; }
