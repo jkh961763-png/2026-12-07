@@ -51,7 +51,6 @@ const KEEP_CLASSES = new Set(Object.keys(CLASS_NAMES).map(Number));
 const VEHICLE_CLASSES = new Set([2, 3, 5, 7]);
 const DETECTION_CONFIDENCE = 0.38;
 const DETECTION_NMS_IOU = 0.5;
-const GATE_RATIOS = [0.43, 0.64];
 const tracks = new Map();
 let visibleObjects = [];
 let events = [];
@@ -61,11 +60,15 @@ let loopVersion = 0;
 let seekVersion = 0;
 let currentSourceName = '';
 let activeObjectUrl = null;
+let autoPlayOnReady = false;
 let replayRange = null;
 let lastReplayAt = null;
 let lastInferenceTime = 0;
 let measuredInferenceFps = 0;
-let gateDistance = null;
+let speedCalibration = null;
+let calibrationMode = false;
+let calibrationDraftDistance = null;
+let calibrationPoints = [];
 let inferenceSession = null;
 let slowModelLoadTimer = null;
 let lastVideoTimestamp = null;
@@ -145,6 +148,14 @@ async function setVideoSource(url, name, isObjectUrl) {
   if (activeObjectUrl && activeObjectUrl !== url) URL.revokeObjectURL(activeObjectUrl);
   activeObjectUrl = isObjectUrl ? url : null;
   currentSourceName = name;
+  autoPlayOnReady = true;
+  speedCalibration = null;
+  calibrationMode = false;
+  calibrationDraftDistance = null;
+  calibrationPoints = [];
+  updateCalibrationHint();
+  updateCalibrationButton();
+  video.controls = true;
   video.pause();
   resetSession();
   video.removeAttribute('src');
@@ -173,33 +184,64 @@ byId('demoButton').addEventListener('click', async () => {
   await setVideoSource('CASE.mp4', '案例视频 · CASE', false);
 });
 
-byId('applySpeed').addEventListener('click', () => {
-  const raw = byId('speedDistance').value.trim();
-  const distance = raw ? Number(raw) : null;
-  if (raw && (!Number.isFinite(distance) || distance <= 0)) {
+byId('speedCalibrate').addEventListener('click', () => {
+  if (!video.videoWidth) {
+    byId('videoName').textContent = '请先选择视频，再校准真实速度';
+    return;
+  }
+  byId('calibrationError').textContent = '';
+  byId('speedDistance').value = speedCalibration ? String(speedCalibration.distance) : '';
+  byId('speedDialog').showModal();
+});
+byId('closeSpeedDialog').addEventListener('click', () => byId('speedDialog').close());
+byId('cancelSpeedDialog').addEventListener('click', () => byId('speedDialog').close());
+byId('startCalibration').addEventListener('click', () => {
+  const distance = Number(byId('speedDistance').value);
+  if (!Number.isFinite(distance) || distance < 0.5) {
+    byId('calibrationError').textContent = '请输入不小于 0.5 米的实际距离。';
     byId('speedDistance').focus();
     return;
   }
-  gateDistance = distance;
-  if (distance) localStorage.setItem('roadSightGateDistance', String(distance));
-  else localStorage.removeItem('roadSightGateDistance');
-  for (const track of tracks.values()) {
-    track.gateCross = null;
-    track.speedKmh = null;
-  }
-  byId('applySpeed').textContent = distance ? '已标定' : '标定';
-  renderObjects();
-  updateSelected();
+  calibrationDraftDistance = distance;
+  calibrationPoints = [];
+  calibrationMode = true;
+  byId('speedDialog').close();
+  video.pause();
+  video.controls = false;
+  updateCalibrationHint();
+});
+byId('cancelCalibration').addEventListener('click', () => {
+  calibrationMode = false;
+  calibrationDraftDistance = null;
+  calibrationPoints = [];
+  video.controls = true;
+  updateCalibrationHint();
 });
 
-byId('gateAxis').addEventListener('change', () => {
+function updateCalibrationHint(message) {
+  const hint = byId('calibrationHint');
+  if (!hint) return;
+  hint.hidden = !calibrationMode && !message;
+  byId('calibrationHintText').textContent = message || (calibrationPoints.length === 0
+    ? '请点击第一个路面校准点'
+    : '请点击第二个路面校准点');
+  byId('cancelCalibration').hidden = !calibrationMode;
+}
+
+function updateCalibrationButton() {
+  const button = byId('speedCalibrate');
+  if (button) button.textContent = speedCalibration ? '已校准 · 重设' : '速度校准';
+}
+
+function clearTrackSpeedMeasurements() {
   for (const track of tracks.values()) {
     track.gateCross = null;
     track.speedKmh = null;
+    track.speedReview = false;
   }
   renderObjects();
   updateSelected();
-});
+}
 
 byId('clearSelection').addEventListener('click', () => {
   selectedId = null;
@@ -245,6 +287,10 @@ video.addEventListener('loadedmetadata', () => {
   syncOverlayGeometry();
   byId('frameResolution').textContent = video.videoWidth + ' × ' + video.videoHeight;
   updateVideoTime();
+  if (autoPlayOnReady && inferenceSession) {
+    autoPlayOnReady = false;
+    video.play().catch(() => {});
+  }
 });
 
 video.addEventListener('play', () => {
@@ -413,10 +459,14 @@ function getDisplayedBox(track) {
   ];
 }
 
-function formatSpeedKmh(track) {
+function formatSpeed(track) {
   if (!VEHICLE_CLASSES.has(track.classId)) return '—';
-  if (!gateDistance) return '需标定';
-  return Number.isFinite(track.speedKmh) ? track.speedKmh.toFixed(1) + ' km/h' : '待过两线';
+  const imageSpeed = Number.isFinite(track.pixelSpeed) && track.pixelSpeed > 0.1
+    ? track.pixelSpeed.toFixed(1) + ' px/s' : '计算中';
+  if (track.speedReview) return '待复核 · ' + imageSpeed;
+  return Number.isFinite(track.speedKmh)
+    ? track.speedKmh.toFixed(1) + ' km/h · ' + imageSpeed
+    : imageSpeed;
 }
 
 function boxIoU(a, b) {
@@ -458,7 +508,7 @@ function updateTracks(detections, time) {
       best = {
         id: nextTrackId++, classId: detection.classId, box: detection.box,
         confidence: detection.confidence, history: [], hits: 0, createdAt: time, lastSeen: time,
-        pixelSpeed: 0, speedKmh: null, gateCross: null, direction: '方向分析中',
+        pixelSpeed: 0, speedKmh: null, gateCross: null, speedReview: false, direction: '方向分析中',
         trend: '正在观察', intention: '持续观察', risk: { level: 'safe', label: '暂无风险' },
         vx: 0, vy: 0
       };
@@ -473,7 +523,7 @@ function updateTracks(detections, time) {
     best.classId = detection.classId;
     best.hits += 1;
     const last = best.history[best.history.length - 1];
-    if (!last || time - last.time >= 0.08) best.history.push({ time: time, x: center[0], y: center[1] });
+    if (!last || time - last.time >= 0.08) best.history.push({ time: time, x: center[0], y: center[1], groundY: detection.box[3] });
     best.history = best.history.filter((point) => time - point.time <= 1.7).slice(-12);
     updateMotion(best);
     updateGateSpeed(best);
@@ -515,24 +565,26 @@ function updateMotion(track) {
 }
 
 function updateGateSpeed(track) {
-  if (!VEHICLE_CLASSES.has(track.classId) || !gateDistance || track.history.length < 2) return;
+  if (!VEHICLE_CLASSES.has(track.classId) || !speedCalibration || track.history.length < 2) return;
   const current = track.history[track.history.length - 1];
   const previous = track.history[track.history.length - 2];
-  const axis = byId('gateAxis').value;
-  const before = axis === 'y' ? previous.y : previous.x;
-  const after = axis === 'y' ? current.y : current.x;
-  const span = axis === 'y' ? captureCanvas.height : captureCanvas.width;
-  for (let i = 0; i < GATE_RATIOS.length; i += 1) {
-    const line = span * GATE_RATIOS[i];
-    const crossed = (before < line && after >= line) || (before > line && after <= line);
+  const { first, unit, length, distance } = speedCalibration;
+  const project = (point) => (point.x - first.x) * unit.x + ((point.groundY ?? point.y) - first.y) * unit.y;
+  const before = project(previous);
+  const after = project(current);
+  const gates = [0, length];
+  for (let i = 0; i < gates.length; i += 1) {
+    const gate = gates[i];
+    const crossed = (before < gate && after >= gate) || (before > gate && after <= gate);
     if (!crossed || Math.abs(after - before) < 0.001) continue;
-    const fraction = (line - before) / (after - before);
+    const fraction = (gate - before) / (after - before);
     const crossTime = previous.time + fraction * (current.time - previous.time);
     if (track.gateCross && track.gateCross.index !== i) {
       const seconds = Math.abs(crossTime - track.gateCross.time);
-      if (seconds > 0.15 && seconds < 30) {
-        const speed = gateDistance / seconds * 3.6;
+      if (seconds >= 0.2 && seconds < 30) {
+        const speed = distance / seconds * 3.6;
         track.speedKmh = speed <= 220 ? speed : null;
+        track.speedReview = speed > 220;
       }
     }
     track.gateCross = { index: i, time: crossTime };
@@ -623,18 +675,22 @@ function drawOverlay() {
   if (overlay.width && overlay.height) {
     overlayCtx.clearRect(0, 0, overlay.width, overlay.height);
     overlayCtx.save();
-    overlayCtx.strokeStyle = 'rgba(255,193,100,.82)';
-    overlayCtx.fillStyle = 'rgba(255,193,100,.95)';
-    overlayCtx.lineWidth = 2;
-    const axis = byId('gateAxis').value;
-    for (let i = 0; i < GATE_RATIOS.length; i += 1) {
-      const pos = (axis === 'y' ? overlay.height : overlay.width) * GATE_RATIOS[i];
-      overlayCtx.beginPath();
-      if (axis === 'y') { overlayCtx.moveTo(0, pos); overlayCtx.lineTo(overlay.width, pos); }
-      else { overlayCtx.moveTo(pos, 0); overlayCtx.lineTo(pos, overlay.height); }
-      overlayCtx.stroke();
-      overlayCtx.font = '12px sans-serif';
-      overlayCtx.fillText('测速线 ' + (i === 0 ? 'A' : 'B'), axis === 'y' ? 8 : pos + 5, axis === 'y' ? Math.max(14, pos - 5) : 16);
+    if (calibrationMode) {
+      overlayCtx.save();
+      calibrationPoints.forEach((point, index) => {
+        overlayCtx.beginPath();
+        overlayCtx.fillStyle = '#f59e0b';
+        overlayCtx.strokeStyle = '#fff';
+        overlayCtx.lineWidth = 2;
+        overlayCtx.arc(point.x, point.y, 8, 0, Math.PI * 2);
+        overlayCtx.fill();
+        overlayCtx.stroke();
+        overlayCtx.fillStyle = '#fff';
+        overlayCtx.font = 'bold 10px sans-serif';
+        overlayCtx.textAlign = 'center';
+        overlayCtx.fillText(String(index + 1), point.x, point.y + 0.5);
+      });
+      overlayCtx.restore();
     }
     overlayCtx.restore();
     const scale = overlay.width / 960;
@@ -652,7 +708,7 @@ function drawOverlay() {
       overlayCtx.strokeRect(x1, y1, x2 - x1, y2 - y1);
       overlayCtx.shadowBlur = 0;
       const riskText = object.risk.level === 'danger' ? ' · 高风险' : object.risk.level === 'warning' ? ' · 预警' : '';
-      const speedText = formatSpeedKmh(object);
+      const speedText = formatSpeed(object);
       const label = 'ID ' + object.id + ' · ' + CLASS_NAMES[object.classId] + ' · ' + speedText + riskText;
       const labelWidth = Math.min(overlay.width - 4, overlayCtx.measureText(label).width + 12);
       const labelHeight = fontSize + 9;
@@ -706,7 +762,7 @@ function renderObjects() {
     const cls = object.id === selectedId ? ' class="selected-row"' : '';
     const level = object.risk.level === 'danger' ? 'danger' : object.risk.level === 'warning' ? 'warning' : 'safe';
     const riskText = object.risk.level === 'danger' ? '高风险' : object.risk.level === 'warning' ? '需关注' : '正常';
-    const speed = formatSpeedKmh(object);
+    const speed = formatSpeed(object);
     return '<tr' + cls + ' data-id="' + object.id + '"><td><b>ID ' + object.id + '</b></td><td>' + CLASS_NAMES[object.classId] + '</td><td>' + speed + '</td><td>' + object.direction + '</td><td>' + object.trend + '</td><td><span class="risk-pill ' + level + '">' + riskText + '</span></td><td>' + Math.round(object.confidence * 100) + '%</td></tr>';
   }).join('');
   body.querySelectorAll('tr[data-id]').forEach((row) => row.addEventListener('click', () => {
@@ -748,7 +804,7 @@ function updateSelected() {
     cropCtx.clearRect(0, 0, cropCanvas.width, cropCanvas.height);
     return;
   }
-  const speed = formatSpeedKmh(object);
+  const speed = formatSpeed(object);
   byId('selectedInfo').innerHTML = '<b>' + CLASS_NAMES[object.classId] + '</b><span>速度 ' + speed + '</span><span>' + object.direction + '</span><span>' + object.intention + '</span><span>风险：' + object.risk.label + '</span>';
   const [x1, y1, x2, y2] = object.box;
   const marginX = Math.max(12, (x2 - x1) * 0.25);
@@ -771,6 +827,38 @@ stage.addEventListener('click', (event) => {
   if (event.target === video && event.clientY > rect.bottom - 56) return;
   const x = (event.clientX - rect.left) * overlay.width / rect.width;
   const y = (event.clientY - rect.top) * overlay.height / rect.height;
+  if (calibrationMode) {
+    if (calibrationPoints.length && Math.hypot(x - calibrationPoints[0].x, y - calibrationPoints[0].y) < 20) {
+      updateCalibrationHint('两处校准点太近，请选择间距更大的位置');
+      return;
+    }
+    calibrationPoints.push({ x: x, y: y });
+    if (calibrationPoints.length < 2) {
+      updateCalibrationHint();
+      return;
+    }
+    const first = calibrationPoints[0];
+    const second = calibrationPoints[1];
+    const dx = second.x - first.x;
+    const dy = second.y - first.y;
+    const length = Math.hypot(dx, dy);
+    speedCalibration = {
+      first: first,
+      unit: { x: dx / length, y: dy / length },
+      length: length,
+      distance: calibrationDraftDistance
+    };
+    calibrationMode = false;
+    calibrationDraftDistance = null;
+    calibrationPoints = [];
+    video.controls = true;
+    clearTrackSpeedMeasurements();
+    updateCalibrationButton();
+    updateCalibrationHint('已校准 ' + speedCalibration.distance + ' 米；车辆通过两处位置后显示 km/h');
+    window.setTimeout(() => updateCalibrationHint(), 5000);
+    video.play().catch(() => {});
+    return;
+  }
   const object = [...visibleObjects].reverse().find((item) => {
     const box = getDisplayedBox(item);
     return x >= box[0] && x <= box[2] && y >= box[1] && y <= box[3];
@@ -851,14 +939,6 @@ async function boot() {
   tickClock();
   setInterval(tickClock, 1000);
   setInterval(updateVideoTime, 300);
-  const savedDistance = Number(localStorage.getItem('roadSightGateDistance'));
-  if (savedDistance > 0) {
-    gateDistance = savedDistance;
-    byId('speedDistance').value = String(savedDistance);
-    byId('applySpeed').textContent = '已标定';
-  }
-  if (!currentSourceName) await setVideoSource('CASE.mp4', '案例视频 · CASE', false);
-
   try {
     slowModelLoadTimer = setTimeout(() => {
       if (inferenceSession) return;
@@ -894,13 +974,17 @@ async function boot() {
     byId('retryModel').hidden = true;
     byId('modelName').textContent = 'YOLO26n · 浏览器本地推理';
     setStatus('模型已就绪', false);
+    if (autoPlayOnReady && video.videoWidth && video.paused) {
+      autoPlayOnReady = false;
+      video.play().catch(() => {});
+    }
   } catch (error) {
     clearTimeout(slowModelLoadTimer);
     slowModelLoadTimer = null;
     const message = String(error && error.message ? error.message : error).replace(/\s+/g, ' ').slice(0, 100);
     byId('modelName').textContent = '模型加载失败：' + message;
     byId('retryModel').hidden = false;
-    byId('videoName').textContent = '视频已载入；模型失败时请检查网络并点“重试加载”';
+    byId('videoName').textContent = '请选择本地视频或点击“加载示例视频”';
     setStatus('模型加载失败', false);
     byId('riskBannerText').textContent = '运行库、WASM 或模型文件无法下载。页面提供了备用镜像；若仍失败，请换网络后重试。';
   }
