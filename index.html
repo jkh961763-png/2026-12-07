@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#07111b">
   <title>交通数据分析</title>
-  <link rel="stylesheet" href="app-modern.css?v=20261208-model-cache">
+  <link rel="stylesheet" href="app-modern.css?v=20261208-realtime-speed">
 </head>
 <body>
   <div class="app-shell">
@@ -16,9 +16,7 @@
       </a>
       <div class="topbar-right">
         <span class="local-badge"><i></i>浏览器本地推理</span>
-        <label class="distance-control" title="填写两条测速线沿车辆行驶方向的实际距离；标定一次后，每辆车通过两线都会自动测速">测速间距<input id="speedDistance" type="number" min="0.1" step="0.1" placeholder="线距"><span>m</span></label>
-        <select id="gateAxis" class="button button-quiet gate-select" aria-label="测速线方向" title="按车辆运动方向选择测速线"><option value="y">横向线 · 测上下行</option><option value="x">竖向线 · 测左右行</option></select>
-        <button id="applySpeed" class="button button-quiet" type="button">标定</button>
+        <button id="speedCalibrate" class="button button-quiet" type="button">速度校准</button>
         <button id="demoButton" class="button button-quiet" type="button">加载示例视频</button>
         <label class="button button-primary" for="videoInput"><span class="plus">＋</span>导入视频</label>
         <input id="videoInput" class="visually-hidden" type="file" accept="video/*">
@@ -74,6 +72,7 @@
             <div class="stage-hud hud-top-right" id="frameClock">00:00:00</div>
             <div class="stage-hud hud-bottom-left" id="frameResolution">等待视频源</div>
             <div class="stage-hud hud-bottom-right">AI 辅助研判</div>
+            <div class="calibration-hint" id="calibrationHint" hidden><span id="calibrationHintText"></span><button id="cancelCalibration" type="button">取消</button></div>
           </div>
           <div class="video-footer">
             <div class="video-controls-note"><span class="keyboard-chip">点击检测框</span><span>查看目标详情与局部放大</span></div>
@@ -107,7 +106,7 @@
         <div class="detail-content">
           <div class="table-wrap">
             <table>
-              <thead><tr><th>目标</th><th>类别</th><th>速度</th><th>画面方向</th><th>运动状态</th><th>危险趋势</th><th>置信度</th></tr></thead>
+              <thead><tr><th>目标</th><th>类别</th><th>实时速度</th><th>画面方向</th><th>运动状态</th><th>危险趋势</th><th>置信度</th></tr></thead>
               <tbody id="objectRows"><tr class="table-empty-row"><td colspan="7"><span>◎</span>播放视频后，识别结果会显示在这里</td></tr></tbody>
             </table>
           </div>
@@ -118,12 +117,22 @@
             <button class="button button-replay" id="replayButton" type="button" disabled>↺&nbsp; 回放最近事件 <span>前后各 5 秒</span></button>
           </div>
         </div>
-        <div class="turn-note"><span>测速说明</span>在本浏览器输入两条黄线沿道路方向的实际间距并点击“标定”一次；此后每辆车通过两线都会自动计算 km/h，未标定或尚未通过两线会显示对应状态。风险为辅助提示，请结合画面判断。</div>
+        <div class="turn-note"><span>速度说明</span>未校准时显示实时画面速度（px/s）；需要真实 km/h 时，点“速度校准”，输入两处路面点的实际距离并依次点击视频画面。测速标记平时隐藏，车辆通过校准点后显示 km/h。</div>
       </section>
 
       <footer class="page-footer"><span>交通数据分析</span><span><i></i>视频和推理均在浏览器本机处理</span><span id="modelName">正在连接模型运行库…</span><button id="retryModel" class="button button-quiet model-retry" type="button" hidden>重试加载</button></footer>
     </main>
   </div>
+  <dialog id="speedDialog" class="calibration-dialog">
+    <form method="dialog" class="calibration-form">
+      <div class="calibration-title"><b>真实速度校准</b><button id="closeSpeedDialog" class="dialog-close" type="button" aria-label="关闭">×</button></div>
+      <p>量出视频中同一道路方向两处路面位置之间的实际距离。开始后，在画面上依次点击这两个位置；校准点只在操作时短暂显示。</p>
+      <label for="speedDistance">两处位置的实际距离</label>
+      <div class="calibration-distance"><input id="speedDistance" type="number" min="0.5" step="0.1" placeholder="例如 10"><span>米</span></div>
+      <small id="calibrationError" class="calibration-error" aria-live="polite"></small>
+      <div class="calibration-actions"><button id="cancelSpeedDialog" class="button button-quiet" type="button">取消</button><button id="startCalibration" class="button button-primary" type="button">开始标记</button></div>
+    </form>
+  </dialog>
   <script>
     window.ortCdnCandidates = [
       { script: 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.min.js', base: 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/' },
@@ -167,7 +176,7 @@
       loadNext();
     });
   </script>
-  <script src="app.js?v=20261208-model-cache" defer></script>
+  <script src="app.js?v=20261208-realtime-speed" defer></script>
 </body>
 </html>
 
