@@ -21,6 +21,10 @@ const ORT_CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/';
 const CLASS_NAMES = { 0: '行人', 1: '自行车', 2: '小汽车', 3: '摩托车', 5: '公交车', 7: '卡车' };
 const KEEP_CLASSES = new Set(Object.keys(CLASS_NAMES).map(Number));
 const VEHICLE_CLASSES = new Set([2, 3, 5, 7]);
+const DETECTION_CONFIDENCE = 0.38;
+const DETECTION_NMS_IOU = 0.5;
+const TARGET_INFERENCE_INTERVAL_MS = 50;
+const MAX_BOX_PREDICTION_SECONDS = 0.28;
 const GATE_RATIOS = [0.43, 0.64];
 const tracks = new Map();
 let visibleObjects = [];
@@ -96,6 +100,8 @@ function resetSession() {
   events = [];
   lastEventAt.clear();
   lastVideoTimestamp = null;
+  lastInferenceTime = 0;
+  measuredInferenceFps = 0;
   lastGlobalEventAt = -Infinity;
   selectedId = null;
   replayRange = null;
@@ -154,7 +160,8 @@ byId('applySpeed').addEventListener('click', () => {
   else localStorage.removeItem('roadSightGateDistance');
   for (const track of tracks.values()) {
     track.gateCross = null;
-    track.speedKmh = null;
+    track.gateAverageKmh = null;
+    track.speedKmh = estimateLiveSpeedKmh(track);
   }
   byId('applySpeed').textContent = distance ? '已标定' : '标定';
   renderObjects();
@@ -164,7 +171,8 @@ byId('applySpeed').addEventListener('click', () => {
 byId('gateAxis').addEventListener('change', () => {
   for (const track of tracks.values()) {
     track.gateCross = null;
-    track.speedKmh = null;
+    track.gateAverageKmh = null;
+    track.speedKmh = estimateLiveSpeedKmh(track);
   }
   renderObjects();
   updateSelected();
@@ -218,6 +226,7 @@ video.addEventListener('loadedmetadata', () => {
 video.addEventListener('play', () => {
   setStatus('正在分析', true);
   updateReplayControls();
+  lastInferenceTime = 0;
   loopVersion += 1;
   inferLoop(loopVersion);
 });
@@ -290,7 +299,7 @@ function inferDetections(output, transform) {
     const offset = i * 6;
     const confidence = data[offset + 4];
     const classId = Math.round(data[offset + 5]);
-    if (confidence < 0.34 || !KEEP_CLASSES.has(classId)) continue;
+    if (confidence < DETECTION_CONFIDENCE || !KEEP_CLASSES.has(classId)) continue;
     const x1 = Math.max(0, Math.min(captureCanvas.width, (data[offset] - transform.left) / transform.scale));
     const y1 = Math.max(0, Math.min(captureCanvas.height, (data[offset + 1] - transform.top) / transform.scale));
     const x2 = Math.max(0, Math.min(captureCanvas.width, (data[offset + 2] - transform.left) / transform.scale));
@@ -298,7 +307,16 @@ function inferDetections(output, transform) {
     if (x2 - x1 < 4 || y2 - y1 < 4) continue;
     result.push({ classId: classId, confidence: confidence, box: [x1, y1, x2, y2] });
   }
-  return result.sort((a, b) => b.confidence - a.confidence).slice(0, 80);
+  const sorted = result.sort((a, b) => b.confidence - a.confidence);
+  const selected = [];
+  for (const detection of sorted) {
+    const overlaps = selected.some((other) => other.classId === detection.classId
+      && boxIoU(other.box, detection.box) > DETECTION_NMS_IOU);
+    if (overlaps) continue;
+    selected.push(detection);
+    if (selected.length >= 60) break;
+  }
+  return selected;
 }
 
 async function inferLoop(version) {
@@ -306,6 +324,7 @@ async function inferLoop(version) {
     const started = performance.now();
     if (inferenceSession && video.readyState >= 2) {
       try {
+        const frameTimestamp = video.currentTime;
         const prepared = preprocessFrame();
         const feeds = {};
         feeds[inferenceSession.inputNames[0]] = prepared.tensor;
@@ -313,10 +332,14 @@ async function inferLoop(version) {
         if (version !== loopVersion) return;
         const output = outputs[inferenceSession.outputNames[0]];
         const detections = inferDetections(output, prepared);
-        visibleObjects = updateTracks(detections, video.currentTime);
-        analyzeRisk(visibleObjects, video.currentTime);
-        const elapsed = Math.max(1, performance.now() - started);
-        measuredInferenceFps = measuredInferenceFps ? measuredInferenceFps * 0.72 + (1000 / elapsed) * 0.28 : 1000 / elapsed;
+        visibleObjects = updateTracks(detections, frameTimestamp);
+        analyzeRisk(visibleObjects, frameTimestamp);
+        const completedAt = performance.now();
+        const elapsed = Math.max(1, completedAt - started);
+        const frameInterval = lastInferenceTime > 0 ? completedAt - lastInferenceTime : elapsed;
+        const currentFps = 1000 / Math.max(1, frameInterval);
+        measuredInferenceFps = measuredInferenceFps ? measuredInferenceFps * 0.72 + currentFps * 0.28 : currentFps;
+        lastInferenceTime = completedAt;
         byId('inferenceRate').textContent = '分析约 ' + measuredInferenceFps.toFixed(1) + ' 帧/秒';
         setStatus('正在分析', true);
         updateMetrics();
@@ -331,12 +354,16 @@ async function inferLoop(version) {
       }
     }
     const elapsed = performance.now() - started;
-    await new Promise((resolve) => setTimeout(resolve, Math.max(80, 210 - elapsed)));
+    await new Promise((resolve) => setTimeout(resolve, Math.max(0, TARGET_INFERENCE_INTERVAL_MS - elapsed)));
   }
 }
 
 function boxCenter(box) {
   return [(box[0] + box[2]) / 2, (box[1] + box[3]) / 2];
+}
+
+function formatSpeedKmh(track) {
+  return Number.isFinite(track.speedKmh) ? track.speedKmh.toFixed(1) + ' km/h' : '— km/h';
 }
 
 function boxIoU(a, b) {
@@ -348,6 +375,16 @@ function boxIoU(a, b) {
   const areaA = Math.max(0, a[2] - a[0]) * Math.max(0, a[3] - a[1]);
   const areaB = Math.max(0, b[2] - b[0]) * Math.max(0, b[3] - b[1]);
   return intersection / Math.max(1, areaA + areaB - intersection);
+}
+
+function shiftBox(box, dx, dy) {
+  return [box[0] + dx, box[1] + dy, box[2] + dx, box[3] + dy];
+}
+
+function getDisplayBox(track) {
+  if (video.paused || !Number.isFinite(track.lastSeen)) return track.box;
+  const age = Math.max(0, Math.min(MAX_BOX_PREDICTION_SECONDS, video.currentTime - track.lastSeen));
+  return shiftBox(track.box, track.vx * age, track.vy * age);
 }
 
 function updateTracks(detections, time) {
@@ -367,25 +404,29 @@ function updateTracks(detections, time) {
     let bestScore = -Infinity;
     for (const track of active) {
       if (used.has(track.id) || track.classId !== detection.classId) continue;
-      const oldCenter = boxCenter(track.box);
-      const distance = Math.hypot(center[0] - oldCenter[0], center[1] - oldCenter[1]);
-      const iou = boxIoU(track.box, detection.box);
-      if (iou < 0.02 && distance > diagonal * 0.11) continue;
-      const score = iou + Math.max(0, 1 - distance / Math.max(1, diagonal * 0.12)) * 0.28;
+      const elapsed = Math.max(0, Math.min(0.35, time - track.lastSeen));
+      const predictedBox = shiftBox(track.box, track.vx * elapsed, track.vy * elapsed);
+      const predictedCenter = boxCenter(predictedBox);
+      const distance = Math.hypot(center[0] - predictedCenter[0], center[1] - predictedCenter[1]);
+      const iou = boxIoU(predictedBox, detection.box);
+      const distanceLimit = Math.max(diagonal * 0.045, Math.min(diagonal * 0.13, 24 + track.pixelSpeed * elapsed));
+      if (iou < 0.02 && distance > distanceLimit) continue;
+      const distanceScore = Math.max(0, 1 - distance / Math.max(1, distanceLimit));
+      const score = iou * 0.72 + distanceScore * 0.28;
       if (score > bestScore) { best = track; bestScore = score; }
     }
     if (!best) {
       best = {
         id: nextTrackId++, classId: detection.classId, box: detection.box,
         confidence: detection.confidence, history: [], hits: 0, createdAt: time, lastSeen: time,
-        pixelSpeed: 0, speedKmh: null, gateCross: null, direction: '方向分析中',
+        pixelSpeed: 0, speedKmh: null, gateAverageKmh: null, gateCross: null, direction: '方向分析中',
         trend: '正在观察', intention: '持续观察', risk: { level: 'safe', label: '暂无风险' },
         vx: 0, vy: 0
       };
       tracks.set(best.id, best);
     }
     used.add(best.id);
-    best.box = detection.box;
+    best.box = detection.box.slice();
     best.confidence = detection.confidence;
     best.lastSeen = time;
     best.classId = detection.classId;
@@ -416,6 +457,7 @@ function updateMotion(track) {
   track.vx = samples.reduce((sum, point) => sum + (point.time - meanTime) * (point.x - meanX), 0) / variance;
   track.vy = samples.reduce((sum, point) => sum + (point.time - meanTime) * (point.y - meanY), 0) / variance;
   track.pixelSpeed = Math.hypot(track.vx, track.vy);
+  track.speedKmh = estimateLiveSpeedKmh(track);
   if (Math.abs(track.vx) > Math.abs(track.vy) * 1.25) track.direction = track.vx > 0 ? '向右行驶' : '向左行驶';
   else track.direction = track.vy > 0 ? '向下行驶' : '向上行驶';
 
@@ -430,6 +472,22 @@ function updateMotion(track) {
     track.intention = delta > 16 ? '右转趋势' : delta < -16 ? '左转趋势' : '保持当前方向';
   }
   track.trend = track.pixelSpeed < 8 ? '低速 / 静止' : (track.intention === '保持当前方向' ? '直行趋势' : track.intention);
+}
+
+function estimateLiveSpeedKmh(track) {
+  if (!gateDistance || !VEHICLE_CLASSES.has(track.classId) || track.history.length < 3) return null;
+  const samples = track.history.slice(-5);
+  const first = samples[0];
+  const last = samples[samples.length - 1];
+  const elapsed = last.time - first.time;
+  if (elapsed < 0.16) return null;
+  const axis = byId('gateAxis').value;
+  const pixels = Math.abs(axis === 'y' ? last.y - first.y : last.x - first.x);
+  const span = axis === 'y' ? captureCanvas.height : captureCanvas.width;
+  const calibratedPixels = span * Math.abs(GATE_RATIOS[1] - GATE_RATIOS[0]);
+  if (calibratedPixels < 1) return null;
+  const speed = pixels / elapsed * (gateDistance / calibratedPixels) * 3.6;
+  return Number.isFinite(speed) && speed <= 220 ? speed : null;
 }
 
 function updateGateSpeed(track) {
@@ -449,7 +507,7 @@ function updateGateSpeed(track) {
       const seconds = Math.abs(crossTime - track.gateCross.time);
       if (seconds > 0.15 && seconds < 30) {
         const speed = gateDistance / seconds * 3.6;
-        track.speedKmh = speed <= 220 ? speed : null;
+        track.gateAverageKmh = speed <= 220 ? speed : null;
       }
     }
     track.gateCross = { index: i, time: crossTime };
@@ -559,7 +617,7 @@ function drawOverlay() {
     overlayCtx.font = '600 ' + fontSize + 'px "Noto Sans SC", sans-serif';
     overlayCtx.textBaseline = 'middle';
     for (const object of visibleObjects) {
-      const [x1, y1, x2, y2] = object.box;
+      const [x1, y1, x2, y2] = getDisplayBox(object);
       const color = getColor(object);
       const selected = object.id === selectedId;
       overlayCtx.lineWidth = selected ? 3 : 2;
@@ -569,9 +627,7 @@ function drawOverlay() {
       overlayCtx.strokeRect(x1, y1, x2 - x1, y2 - y1);
       overlayCtx.shadowBlur = 0;
       const riskText = object.risk.level === 'danger' ? ' · 高风险' : object.risk.level === 'warning' ? ' · 预警' : '';
-      const speedText = object.speedKmh !== null && object.speedKmh !== undefined
-        ? object.speedKmh.toFixed(1) + ' km/h'
-        : object.pixelSpeed.toFixed(0) + ' px/s';
+      const speedText = formatSpeedKmh(object);
       const label = 'ID ' + object.id + ' · ' + CLASS_NAMES[object.classId] + ' · ' + speedText + riskText;
       const labelWidth = Math.min(overlay.width - 4, overlayCtx.measureText(label).width + 12);
       const labelHeight = fontSize + 9;
@@ -625,9 +681,7 @@ function renderObjects() {
     const cls = object.id === selectedId ? ' class="selected-row"' : '';
     const level = object.risk.level === 'danger' ? 'danger' : object.risk.level === 'warning' ? 'warning' : 'safe';
     const riskText = object.risk.level === 'danger' ? '高风险' : object.risk.level === 'warning' ? '需关注' : '正常';
-    const speed = object.speedKmh !== null && object.speedKmh !== undefined
-      ? object.speedKmh.toFixed(1) + ' km/h'
-      : object.pixelSpeed.toFixed(0) + ' px/s';
+    const speed = formatSpeedKmh(object);
     return '<tr' + cls + ' data-id="' + object.id + '"><td><b>ID ' + object.id + '</b></td><td>' + CLASS_NAMES[object.classId] + '</td><td>' + speed + '</td><td>' + object.direction + '</td><td>' + object.trend + '</td><td><span class="risk-pill ' + level + '">' + riskText + '</span></td><td>' + Math.round(object.confidence * 100) + '%</td></tr>';
   }).join('');
   body.querySelectorAll('tr[data-id]').forEach((row) => row.addEventListener('click', () => {
@@ -669,10 +723,12 @@ function updateSelected() {
     cropCtx.clearRect(0, 0, cropCanvas.width, cropCanvas.height);
     return;
   }
-  const speed = object.speedKmh !== null && object.speedKmh !== undefined
-    ? object.speedKmh.toFixed(1) + ' km/h'
-    : object.pixelSpeed.toFixed(1) + ' px/s';
-  byId('selectedInfo').innerHTML = '<b>' + CLASS_NAMES[object.classId] + '</b><span>速度 ' + speed + '</span><span>' + object.direction + '</span><span>' + object.intention + '</span><span>风险：' + object.risk.label + '</span>';
+  const speed = formatSpeedKmh(object);
+  const speedLabel = gateDistance ? '实时估算 ' + speed : '实时速度 ' + speed;
+  const intervalSpeed = Number.isFinite(object.gateAverageKmh)
+    ? '<span>两线区间均速 ' + object.gateAverageKmh.toFixed(1) + ' km/h</span>'
+    : '';
+  byId('selectedInfo').innerHTML = '<b>' + CLASS_NAMES[object.classId] + '</b><span>' + speedLabel + '</span>' + intervalSpeed + '<span>' + object.direction + '</span><span>' + object.intention + '</span><span>风险：' + object.risk.label + '</span>';
   const [x1, y1, x2, y2] = object.box;
   const marginX = Math.max(12, (x2 - x1) * 0.25);
   const marginY = Math.max(12, (y2 - y1) * 0.25);
@@ -692,7 +748,10 @@ stage.addEventListener('click', (event) => {
   if (event.target === video && event.clientY > rect.bottom - 56) return;
   const x = (event.clientX - rect.left) * overlay.width / rect.width;
   const y = (event.clientY - rect.top) * overlay.height / rect.height;
-  const object = [...visibleObjects].reverse().find((item) => x >= item.box[0] && x <= item.box[2] && y >= item.box[1] && y <= item.box[3]);
+  const object = [...visibleObjects].reverse().find((item) => {
+    const [x1, y1, x2, y2] = getDisplayBox(item);
+    return x >= x1 && x <= x2 && y >= y1 && y <= y2;
+  });
   if (object) {
     selectedId = object.id;
     renderObjects();
