@@ -4,21 +4,19 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#07111b">
-  <title>路瞳 · 智能交通监控</title>
-  <link rel="stylesheet" href="app.css">
+  <title>交通数据分析</title>
+  <link rel="stylesheet" href="app-modern.css">
 </head>
 <body>
   <div class="app-shell">
     <header class="topbar">
-      <a class="brand" href="#" aria-label="路瞳首页">
+      <a class="brand" href="#" aria-label="交通数据分析首页">
         <span class="brand-mark"><span></span><span></span><span></span></span>
-        <span><b>路瞳</b><small>ROAD SIGHT · TRAFFIC INTELLIGENCE</small></span>
+        <span><b>交通数据分析</b><small>TRAFFIC DATA ANALYSIS</small></span>
       </a>
       <div class="topbar-right">
         <span class="local-badge"><i></i>浏览器本地推理</span>
-        <label class="distance-control" title="填写两条测速线之间的实测距离">测速间距<input id="speedDistance" type="number" min="0.1" step="0.1" placeholder="实测米数"><span>m</span></label>
-        <select id="gateAxis" class="button button-quiet gate-select" aria-label="测速线方向" title="按车辆运动方向选择测速线"><option value="y">横向线 · 测上下行</option><option value="x">竖向线 · 测左右行</option></select>
-        <button id="applySpeed" class="button button-quiet" type="button">标定</button>
+        <span class="local-badge speed-default-badge" title="按常见人行横道 6 米预设；测速线方向按车辆运动方向自动选择"><i></i>横道测速默认 6 m</span>
         <button id="demoButton" class="button button-quiet" type="button">加载示例视频</button>
         <label class="button button-primary" for="videoInput"><span class="plus">＋</span>导入视频</label>
         <input id="videoInput" class="visually-hidden" type="file" accept="video/*">
@@ -30,7 +28,7 @@
         <div>
           <div class="eyebrow"><span class="eyebrow-line"></span>交通态势 · 实时分析</div>
           <h1>道路智能监控<span class="heading-dot">.</span></h1>
-          <p>车辆识别、运动趋势研判与风险预警，一屏掌握。</p>
+          <p>载入视频后自动识别目标、测算速度与观察风险趋势</p>
         </div>
         <div class="clock-card">
           <span class="clock-icon">◷</span>
@@ -64,8 +62,8 @@
             <canvas id="overlayCanvas"></canvas>
             <div id="emptyState" class="empty-state">
               <div class="empty-visual"><span class="scan scan-one"></span><span class="scan scan-two"></span><span class="empty-camera">⌖</span></div>
-              <strong>等待载入监控视频</strong>
-              <span>支持 MP4、MOV、AVI 等常见格式</span>
+              <strong>选择一个视频开始分析</strong>
+              <span>载入示例或本地视频后自动播放并开始检测</span>
               <label for="videoInput" class="button button-primary empty-import">＋&nbsp; 选择本地视频</label>
             </div>
             <div class="stage-corner corner-tl"></div><div class="stage-corner corner-tr"></div>
@@ -79,10 +77,17 @@
             <div class="video-controls-note"><span class="keyboard-chip">点击检测框</span><span>查看目标详情与局部放大</span></div>
             <div class="video-footer-right"><span id="inferenceRate">推理频率 —</span><span class="footer-divider"></span><span id="videoTime">00:00 / 00:00</span></div>
           </div>
+          <div class="replay-bar" id="replayBar" hidden>
+            <div class="replay-heading"><b>事件片段</b><span id="replayEventLabel">前后各 5 秒</span></div>
+            <button class="button replay-toggle" id="replayToggle" type="button" disabled>播放片段</button>
+            <input id="replaySeek" class="replay-seek" type="range" min="0" max="10" step="0.05" value="0" aria-label="拖动查看事件片段">
+            <span class="replay-clock" id="replayClock">00:00 / 00:00</span>
+            <button class="replay-close" id="replayClose" type="button">结束回放</button>
+          </div>
         </article>
 
         <aside class="panel side-panel">
-          <div class="panel-heading side-heading"><div><h2>风险预警</h2><p>基于目标短时运动的冲突提示</p></div><span class="event-count"><b id="riskBadge">0</b><small>当前</small></span></div>
+          <div class="panel-heading side-heading"><div><h2>风险提示</h2><p>结合目标距离与短时运动方向</p></div><span class="event-count"><b id="riskBadge">0</b><small>当前</small></span></div>
           <div id="riskBanner" class="risk-banner risk-banner-idle"><span class="risk-symbol">✓</span><div><b id="riskBannerTitle">暂无风险预警</b><span id="riskBannerText">载入视频后开始分析目标动态</span></div></div>
           <div class="feed-heading"><span>事件记录</span><span id="eventCountLabel">本次 0 条</span></div>
           <div id="eventFeed" class="event-feed">
@@ -100,7 +105,7 @@
         <div class="detail-content">
           <div class="table-wrap">
             <table>
-              <thead><tr><th>目标</th><th>类别</th><th>速度</th><th>画面方向</th><th>运动状态</th><th>危险趋势</th><th>置信度</th></tr></thead>
+              <thead><tr><th>目标</th><th>类别</th><th>区间均速</th><th>画面方向</th><th>运动状态</th><th>危险趋势</th><th>置信度</th></tr></thead>
               <tbody id="objectRows"><tr class="table-empty-row"><td colspan="7"><span>◎</span>播放视频后，识别结果会显示在这里</td></tr></tbody>
             </table>
           </div>
@@ -108,16 +113,17 @@
             <div class="selected-topline"><span class="selected-kicker">目标详情</span><span class="selected-id" id="selectedId">未选择</span></div>
             <div class="crop-frame"><canvas id="cropCanvas"></canvas><div id="cropPlaceholder" class="crop-placeholder"><span>⌖</span><small>选择一个目标查看局部放大</small></div></div>
             <div class="selected-info" id="selectedInfo"><span class="muted">尚未选中监控目标</span></div>
-            <button class="button button-replay" id="replayButton" type="button" disabled>↺&nbsp; 回放预警片段 <span>前后各 4 秒</span></button>
+            <button class="button button-replay" id="replayButton" type="button" disabled>↺&nbsp; 回放最近事件 <span>前后各 5 秒</span></button>
           </div>
         </div>
-        <div class="turn-note"><span>速度说明</span>未标定前显示画面像素速度；配置测速区间的实测距离后，车辆通过两条线即可显示 km/h。危险趋势为辅助研判。</div>
+        <div class="turn-note"><span>测速说明</span>默认按常见人行横道 6 m 估算，车辆完整通过两条测速线后显示区间均速（km/h）；方向自动识别，超出 120 km/h 可信上限时不报数。现场距离和拍摄角度不同会影响估算精度；实线用于上下行，虚线用于左右行。</div>
       </section>
 
-      <footer class="page-footer"><span>路瞳 · 智能交通监控</span><span><i></i>视频和推理均在浏览器本机处理</span><span id="modelName">正在载入 YOLO26n…</span></footer>
+      <footer class="page-footer"><span>交通数据分析</span><span><i></i>视频和推理均在浏览器本机处理</span><span id="modelName">正在载入 YOLO26n…</span></footer>
     </main>
   </div>
-  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.min.js"></script>
-  <script src="app.js" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.webgpu.min.js"></script>
+  <script src="app.js?v=20261208-final" defer></script>
 </body>
 </html>
+
