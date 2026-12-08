@@ -54,6 +54,7 @@ let events = [];
 let selectedId = null;
 let nextTrackId = 1;
 let loopVersion = 0;
+let seekVersion = 0;
 let currentSourceName = '';
 let activeObjectUrl = null;
 let replayRange = null;
@@ -265,15 +266,18 @@ video.addEventListener('timeupdate', () => {
   updateReplayControls();
 });
 video.addEventListener('seeking', () => {
+  seekVersion += 1;
   if (replayRange && (video.currentTime < replayRange.start || video.currentTime > replayRange.end)) {
     video.currentTime = Math.max(replayRange.start, Math.min(replayRange.end, video.currentTime));
     return;
   }
-  if (lastVideoTimestamp !== null && Math.abs(video.currentTime - lastVideoTimestamp) > 1.5) {
-    tracks.clear();
-    visibleObjects = [];
-    selectedId = null;
-  }
+  tracks.clear();
+  visibleObjects = [];
+  selectedId = null;
+  renderObjects();
+  updateSelected();
+  updateMetrics();
+  updateRiskBanner();
   updateReplayControls();
 });
 video.addEventListener('error', () => {
@@ -342,15 +346,24 @@ async function inferLoop(version) {
     const started = performance.now();
     if (inferenceSession && video.readyState >= 2) {
       try {
+        const frameTime = video.currentTime;
+        const seekAtStart = seekVersion;
         const prepared = preprocessFrame();
         const feeds = {};
         feeds[inferenceSession.inputNames[0]] = prepared.tensor;
         const outputs = await inferenceSession.run(feeds);
         if (version !== loopVersion) return;
+        // Ignore a result if the user sought to a different part of the video
+        // while this inference was still running.
+        if (seekAtStart !== seekVersion || Math.abs(video.currentTime - frameTime) > 0.75) {
+          const retryDelay = Math.max(0, 120 - (performance.now() - started));
+          await new Promise((resolve) => setTimeout(resolve, retryDelay));
+          continue;
+        }
         const output = outputs[inferenceSession.outputNames[0]];
         const detections = inferDetections(output, prepared);
-        visibleObjects = updateTracks(detections, video.currentTime);
-        analyzeRisk(visibleObjects, video.currentTime);
+        visibleObjects = updateTracks(detections, frameTime);
+        analyzeRisk(visibleObjects, frameTime);
         const elapsed = Math.max(1, performance.now() - started);
         measuredInferenceFps = measuredInferenceFps ? measuredInferenceFps * 0.72 + (1000 / elapsed) * 0.28 : 1000 / elapsed;
         byId('inferenceRate').textContent = '分析约 ' + measuredInferenceFps.toFixed(1) + ' 帧/秒';
@@ -367,12 +380,33 @@ async function inferLoop(version) {
       }
     }
     const elapsed = performance.now() - started;
-    await new Promise((resolve) => setTimeout(resolve, Math.max(80, 210 - elapsed)));
+    await new Promise((resolve) => setTimeout(resolve, Math.max(0, 120 - elapsed)));
   }
 }
 
 function boxCenter(box) {
   return [(box[0] + box[2]) / 2, (box[1] + box[3]) / 2];
+}
+
+function getDisplayedBox(track) {
+  const box = track.box;
+  const age = Math.max(0, Math.min(0.25, video.currentTime - track.lastSeen));
+  if (age === 0 || track.history.length < 3) return box;
+
+  // Inference is asynchronous while playback continues. Predict the box from
+  // the captured frame to the frame currently visible in the player.
+  const boxWidth = box[2] - box[0];
+  const boxHeight = box[3] - box[1];
+  const maxDx = Math.min(captureCanvas.width * 0.12, Math.max(10, boxWidth * 1.8));
+  const maxDy = Math.min(captureCanvas.height * 0.12, Math.max(10, boxHeight * 1.8));
+  const dx = Math.max(-maxDx, Math.min(maxDx, track.vx * age));
+  const dy = Math.max(-maxDy, Math.min(maxDy, track.vy * age));
+  return [
+    Math.max(0, Math.min(captureCanvas.width, box[0] + dx)),
+    Math.max(0, Math.min(captureCanvas.height, box[1] + dy)),
+    Math.max(0, Math.min(captureCanvas.width, box[2] + dx)),
+    Math.max(0, Math.min(captureCanvas.height, box[3] + dy))
+  ];
 }
 
 function formatSpeedKmh(track) {
@@ -425,10 +459,9 @@ function updateTracks(detections, time) {
       tracks.set(best.id, best);
     }
     used.add(best.id);
-    const previousBox = best.box;
-    best.box = best.hits > 0 && boxIoU(previousBox, detection.box) >= 0.2
-      ? detection.box.map((value, index) => value * 0.84 + previousBox[index] * 0.16)
-      : detection.box;
+    // Use the latest detector box directly; blending the previous box makes
+    // the outline trail behind fast-moving vehicles.
+    best.box = detection.box.slice();
     best.confidence = detection.confidence;
     best.lastSeen = time;
     best.classId = detection.classId;
@@ -602,7 +635,7 @@ function drawOverlay() {
     overlayCtx.font = '600 ' + fontSize + 'px "Noto Sans SC", sans-serif';
     overlayCtx.textBaseline = 'middle';
     for (const object of visibleObjects) {
-      const [x1, y1, x2, y2] = object.box;
+      const [x1, y1, x2, y2] = getDisplayedBox(object);
       const color = getColor(object);
       const selected = object.id === selectedId;
       overlayCtx.lineWidth = selected ? 3 : 2;
@@ -731,7 +764,10 @@ stage.addEventListener('click', (event) => {
   if (event.target === video && event.clientY > rect.bottom - 56) return;
   const x = (event.clientX - rect.left) * overlay.width / rect.width;
   const y = (event.clientY - rect.top) * overlay.height / rect.height;
-  const object = [...visibleObjects].reverse().find((item) => x >= item.box[0] && x <= item.box[2] && y >= item.box[1] && y <= item.box[3]);
+  const object = [...visibleObjects].reverse().find((item) => {
+    const box = getDisplayedBox(item);
+    return x >= box[0] && x <= box[2] && y >= box[1] && y <= box[3];
+  });
   if (object) {
     selectedId = object.id;
     renderObjects();
