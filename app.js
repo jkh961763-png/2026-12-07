@@ -41,7 +41,11 @@ if (typeof ResizeObserver === 'function') {
 }
 
 const MODEL_URL = 'yolo26n.onnx';
-const ORT_CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/';
+const ORT_CDN_BASES = [
+  'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/',
+  'https://unpkg.com/onnxruntime-web@1.22.0/dist/'
+];
+const MODEL_CACHE_NAME = 'road-sight-yolo26n-cache-v1';
 const CLASS_NAMES = { 0: '行人', 1: '自行车', 2: '小汽车', 3: '摩托车', 5: '公交车', 7: '卡车' };
 const KEEP_CLASSES = new Set(Object.keys(CLASS_NAMES).map(Number));
 const VEHICLE_CLASSES = new Set([2, 3, 5, 7]);
@@ -410,7 +414,9 @@ function getDisplayedBox(track) {
 }
 
 function formatSpeedKmh(track) {
-  return Number.isFinite(track.speedKmh) ? track.speedKmh.toFixed(1) + ' km/h' : '— km/h';
+  if (!VEHICLE_CLASSES.has(track.classId)) return '—';
+  if (!gateDistance) return '需标定';
+  return Number.isFinite(track.speedKmh) ? track.speedKmh.toFixed(1) + ' km/h' : '待过两线';
 }
 
 function boxIoU(a, b) {
@@ -509,7 +515,7 @@ function updateMotion(track) {
 }
 
 function updateGateSpeed(track) {
-  if (!gateDistance || track.history.length < 2) return;
+  if (!VEHICLE_CLASSES.has(track.classId) || !gateDistance || track.history.length < 2) return;
   const current = track.history[track.history.length - 1];
   const previous = track.history[track.history.length - 2];
   const axis = byId('gateAxis').value;
@@ -518,7 +524,8 @@ function updateGateSpeed(track) {
   const span = axis === 'y' ? captureCanvas.height : captureCanvas.width;
   for (let i = 0; i < GATE_RATIOS.length; i += 1) {
     const line = span * GATE_RATIOS[i];
-    if ((before - line) * (after - line) > 0 || Math.abs(after - before) < 0.001) continue;
+    const crossed = (before < line && after >= line) || (before > line && after <= line);
+    if (!crossed || Math.abs(after - before) < 0.001) continue;
     const fraction = (line - before) / (after - before);
     const crossTime = previous.time + fraction * (current.time - previous.time);
     if (track.gateCross && track.gateCross.index !== i) {
@@ -781,6 +788,65 @@ function tickClock() {
   byId('dateText').textContent = now.toLocaleDateString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', weekday: 'short' });
 }
 
+function updateModelDownloadProgress(loaded, total) {
+  const loadedMb = (loaded / (1024 * 1024)).toFixed(1);
+  const totalMb = total ? (total / (1024 * 1024)).toFixed(1) : null;
+  const progress = total ? Math.min(100, Math.round(loaded / total * 100)) + '% · ' : '';
+  byId('modelName').textContent = '下载检测模型 ' + progress + loadedMb + (totalMb ? ' / ' + totalMb : '') + ' MB';
+  byId('metricStatus').textContent = '下载模型';
+  byId('riskBannerText').textContent = '首次下载模型后会缓存在当前浏览器；之后打开会从本机读取。';
+}
+
+async function loadModelBytes() {
+  const modelUrl = new URL(MODEL_URL, window.location.href).href;
+  let cache = null;
+  try {
+    if ('caches' in window) {
+      cache = await caches.open(MODEL_CACHE_NAME);
+      const cachedResponse = await cache.match(modelUrl);
+      if (cachedResponse) {
+        byId('modelName').textContent = '从本机缓存读取检测模型…';
+        return new Uint8Array(await cachedResponse.arrayBuffer());
+      }
+    }
+  } catch (error) {
+    cache = null;
+  }
+
+  const response = await fetch(modelUrl, { cache: 'force-cache' });
+  if (!response.ok) throw new Error('模型下载失败（HTTP ' + response.status + '）');
+  const total = Number(response.headers.get('content-length')) || 0;
+  let bytes;
+  if (response.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader();
+    const chunks = [];
+    let loaded = 0;
+    while (true) {
+      const part = await reader.read();
+      if (part.done) break;
+      chunks.push(part.value);
+      loaded += part.value.byteLength;
+      updateModelDownloadProgress(loaded, total);
+    }
+    bytes = new Uint8Array(loaded);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+  } else {
+    bytes = new Uint8Array(await response.arrayBuffer());
+    updateModelDownloadProgress(bytes.byteLength, total);
+  }
+  if (cache) {
+    const savedResponse = new Response(bytes.slice().buffer, { headers: { 'Content-Type': 'application/octet-stream' } });
+    cache.put(modelUrl, savedResponse).catch(() => {});
+  }
+  return bytes;
+}
+
+byId('retryModel').addEventListener('click', () => window.location.reload());
+
 async function boot() {
   tickClock();
   setInterval(tickClock, 1000);
@@ -791,37 +857,52 @@ async function boot() {
     byId('speedDistance').value = String(savedDistance);
     byId('applySpeed').textContent = '已标定';
   }
-  if (!window.ort) {
-    byId('modelName').textContent = '无法载入推理组件：请检查网络';
-    setStatus('模型加载失败', false);
-    byId('riskBannerText').textContent = '推理组件无法连接，请检查网络后刷新页面';
-    return;
-  }
+  if (!currentSourceName) await setVideoSource('CASE.mp4', '案例视频 · CASE', false);
+
   try {
-    ort.env.wasm.wasmPaths = ORT_CDN;
-    ort.env.wasm.numThreads = 1;
     slowModelLoadTimer = setTimeout(() => {
       if (inferenceSession) return;
-      byId('modelName').textContent = '模型仍在加载（约 10 MB），请保持网络连接';
       byId('metricStatus').textContent = '模型加载较慢';
-      byId('riskBannerText').textContent = '首次打开正在下载并初始化检测模型，完成后会自动开始分析';
+      byId('riskBannerText').textContent = '正在连接运行库、下载约 10 MB 模型或初始化本机推理；页面底部会显示下载进度。';
     }, 20000);
-    inferenceSession = await ort.InferenceSession.create(MODEL_URL, {
-      executionProviders: ['wasm'],
-      graphOptimizationLevel: 'all'
-    });
+    if (window.ortReady) await window.ortReady;
+    if (!window.ort) throw new Error('ONNX Runtime 推理组件不可用');
+
+    ort.env.wasm.numThreads = 1;
+    const modelBytes = await loadModelBytes();
+    byId('modelName').textContent = '模型已下载，正在初始化本机推理…';
+    byId('metricStatus').textContent = '初始化模型';
+    const preferredBase = window.ortBaseUrl;
+    const wasmBases = [...new Set([preferredBase, ...ORT_CDN_BASES].filter(Boolean))];
+    let lastLoadError = null;
+    for (const base of wasmBases) {
+      try {
+        ort.env.wasm.wasmPaths = base;
+        inferenceSession = await ort.InferenceSession.create(modelBytes, {
+          executionProviders: ['wasm'],
+          graphOptimizationLevel: 'all'
+        });
+        break;
+      } catch (error) {
+        lastLoadError = error;
+      }
+    }
+    if (!inferenceSession) throw lastLoadError || new Error('检测模型初始化失败');
+
     clearTimeout(slowModelLoadTimer);
     slowModelLoadTimer = null;
+    byId('retryModel').hidden = true;
     byId('modelName').textContent = 'YOLO26n · 浏览器本地推理';
     setStatus('模型已就绪', false);
-    if (!currentSourceName) await setVideoSource('CASE.mp4', '案例视频 · CASE', false);
   } catch (error) {
     clearTimeout(slowModelLoadTimer);
     slowModelLoadTimer = null;
-    byId('modelName').textContent = '模型载入失败：' + error.message;
-    byId('videoName').textContent = '请确认模型文件和网络连接可用';
+    const message = String(error && error.message ? error.message : error).replace(/\s+/g, ' ').slice(0, 100);
+    byId('modelName').textContent = '模型加载失败：' + message;
+    byId('retryModel').hidden = false;
+    byId('videoName').textContent = '视频已载入；模型失败时请检查网络并点“重试加载”';
     setStatus('模型加载失败', false);
-    byId('riskBannerText').textContent = '检测模型加载失败，请检查网络后刷新页面';
+    byId('riskBannerText').textContent = '运行库、WASM 或模型文件无法下载。页面提供了备用镜像；若仍失败，请换网络后重试。';
   }
   requestAnimationFrame(drawOverlay);
 }
