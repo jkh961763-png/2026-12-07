@@ -190,6 +190,8 @@ tbody tr.object-row:hover, tbody tr.object-row.selected { background: #edf5ff; }
 .page-footer { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 4px 2px 0; color: #8793a3; font-size: 8px; }
 .page-footer span:nth-child(2) { display: flex; align-items: center; gap: 5px; color: #638174; }
 .page-footer span:last-child { color: #66758b; font-size: 8px; }
+.page-footer #modelName { color: #66758b; font-size: 8px; text-align: right; overflow-wrap: anywhere; }
+.model-retry { height: 23px; padding: 0 8px; font-size: 8px; }
 
 .replay-bar { flex: none; display: grid; grid-template-columns: auto auto minmax(70px,1fr) auto auto; align-items: center; gap: 9px; margin-top: 7px; padding: 7px 9px; border: 1px solid #cfe0fb; border-radius: 8px; background: #f1f6ff; }
 .replay-heading { display: flex; flex-direction: column; gap: 2px; white-space: nowrap; }
@@ -238,6 +240,7 @@ tbody tr.object-row:hover, tbody tr.object-row.selected { background: #edf5ff; }
   .replay-close { grid-column: 3; grid-row: 2; justify-self: end; }
   .page-footer { flex-wrap: wrap; }
   .page-footer span:last-child { width: 100%; }
+  .page-footer #modelName { width: 100%; text-align: left; }
 }
 @media (max-height: 720px) and (min-width: 781px) {
   .app-shell { min-height: 0; }
